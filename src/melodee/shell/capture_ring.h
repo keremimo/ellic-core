@@ -53,6 +53,7 @@ struct CaptureRing {
             return;
         }
     }
+    void clear() { written = 0; } // nothing played kept (Ableton Move's Shift + Capture): the next Recall finds none
     unsigned played(unsigned track) const { // notes kept of a track
         unsigned n = 0;
         for (unsigned k = 0; k < count(); ++k) n += newest(k).track == track % track_count;
