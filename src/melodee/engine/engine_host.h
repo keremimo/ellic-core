@@ -119,6 +119,16 @@ public:
         lost.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    // Audio thread, before render() (a device whose pads come in its own audio cycle: Ableton Move): a pad's note
+    // played at the start of the block about to render, so it sounds in the cycle that read it, a block ahead of
+    // the MIDI thread. The NoteOn the MIDI thread then sends for the same press (the same track and key, as the
+    // shell plays it, records and lights it) is dropped when it comes. Only a plain note: what a pad does past that
+    // (16 Levels, a chord, the arp, Note Repeat) stays the MIDI thread's. False when hand_slots wait already.
+    bool hand_note(unsigned track, uint16_t key, int16_t velocity);
+    static constexpr unsigned hand_slots = 16;
+    // Any thread: notes handed so, and the MIDI thread's NoteOns dropped for them (status, the tests).
+    uint32_t notes_handed() const { return handed_total.load(std::memory_order_relaxed); }
+    uint32_t handed_matched() const { return handed_dropped.load(std::memory_order_relaxed); }
     // MIDI thread: a note played at `ns` (CLOCK_MONOTONIC, the pad's or the MIDI message's receive stamp). It plays
     // a block after the frame being rendered then, at that frame (Command::timed), so two hits keep their spacing
     // to the frame instead of moving to block starts. Untimed (the next block's start) while the clock is unknown.
@@ -777,6 +787,14 @@ private:
     std::atomic<uint32_t> parked_serial {0}, resume_serial {0};
     std::atomic<unsigned> parks_done {0};
     std::atomic<uint64_t> blocks_seen {0};
+    // hand_note() (audio thread only): the notes to play at the next block's start, and those played whose
+    // NoteOn from the MIDI thread is still to come (dropped then), each with the block it was handed in.
+    struct Handed { uint8_t track = 0; uint16_t key = 0; int16_t velocity = 0; uint64_t block = 0; };
+    std::array<Handed, hand_slots> handed_play {}, handed_wait {};
+    unsigned handed_plays = 0, handed_waits = 0;
+    std::atomic<uint32_t> handed_total {0}, handed_dropped {0};
+    void play_handed();                      // render(): at the block's start
+    bool drop_handed(const Command& c);      // take_commands(): the MIDI thread's NoteOn for a handed note
     bool park_over() const { return int32_t(resume_serial.load(std::memory_order_acquire) - park_wanted) >= 0; }
     void play_parked(int32_t* out, unsigned frames, float* stems);
     void go_parked(); // audio thread, the last thing in a block

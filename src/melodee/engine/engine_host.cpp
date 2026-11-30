@@ -285,6 +285,7 @@ unsigned EngineHost::take_commands(unsigned offset, unsigned frames) {
         if (park_wanted) return frames; // a Park taken: what came after it waits for the loader's project
         if (!has_waiting) {
             if (!queue.pop(waiting)) return frames;
+            if (handed_waits && waiting.type == Command::Type::NoteOn && drop_handed(waiting)) continue; // played already (hand_note())
             has_waiting = true;
             hand_early = waiting.timed && hand_midi(waiting, offset);
         }
@@ -309,6 +310,44 @@ unsigned EngineHost::take_commands(unsigned offset, unsigned frames) {
         from_hand = hand_early = false;
     }
     return frames;
+}
+
+bool EngineHost::hand_note(unsigned track, uint16_t key, int16_t velocity) {
+    if (track >= track_count || velocity <= 0 || handed_plays >= hand_slots || handed_waits >= hand_slots) return false;
+    const Handed h {uint8_t(track), key, velocity, blocks_seen.load(std::memory_order_relaxed)};
+    handed_play[handed_plays++] = h;
+    handed_wait[handed_waits++] = h; // its NoteOn may come before this block is rendered
+    handed_total.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// The handed notes, as apply() plays a pad's NoteOn (its MIDI out too), at the block's start; and those whose NoteOn
+// never came (the MIDI thread gave the press another job after all) forgotten after a while.
+void EngineHost::play_handed() {
+    for (unsigned n = 0; n < handed_plays; ++n) {
+        const auto& h = handed_play[n];
+        block_at = 0;
+        from_hand = true;
+        apply(Command {Command::Type::NoteOn, h.track, 0, h.key, h.velocity});
+        from_hand = false;
+    }
+    handed_plays = 0;
+    const uint64_t now = blocks_seen.load(std::memory_order_relaxed);
+    unsigned kept = 0;
+    for (unsigned n = 0; n < handed_waits; ++n)
+        if (now - handed_wait[n].block < 64) handed_wait[kept++] = handed_wait[n]; // ~0.2 s
+    handed_waits = kept;
+}
+
+bool EngineHost::drop_handed(const Command& c) {
+    for (unsigned n = 0; n < handed_waits; ++n) {
+        if (handed_wait[n].track != c.track || handed_wait[n].key != c.index) continue;
+        for (unsigned k = n + 1; k < handed_waits; ++k) handed_wait[k - 1] = handed_wait[k];
+        --handed_waits;
+        handed_dropped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 // A note played by hand, timed a block after it was played (send_at()) so its sound keeps its spacing to the frame:
@@ -3301,6 +3340,7 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
     frames = std::min(frames, block);
     // The commands due at the block's start; a timed note later in it splits the block at its frame, below.
     unsigned next_command = take_commands(0, frames);
+    play_handed();       // a device's pads read in this cycle (hand_note()), at the block's start
     plan_compensation(); // roadmap P4: how late each path plays this block
     plan_keys();         // and which chains wait for the tracks keying them
     midi_thinned(frames); // MIDI tracks' slot values that waited their 2 ms
