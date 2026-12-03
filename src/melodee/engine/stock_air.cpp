@@ -6,6 +6,7 @@
 #include "melodee/engine/stock_air.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace melodee::stock {
 namespace {
@@ -2594,22 +2595,24 @@ void MultiChorus::process(float* l, float* r, unsigned n, bool start) {
 }
 
 namespace {
-enum : unsigned { KnobDelay = 0, KnobDiffDelay = 1, KnobTapeDelay = 2, KnobReverbSmall = 4, KnobReverbMedium = 5, KnobReverbLarge = 6, KnobSpring = 7, KnobBPFilter = 10, KnobLimiter = 12, KnobPumper = 13, KnobTransient = 14, KnobNoiseGate = 15, KnobAmpSim = 16, KnobTubeDrive = 17, KnobSoftClipper = 18, KnobEnsemble = 19, KnobMultiChorus = 20, KnobPhaser = 21, KnobFlanger = 22 };
+enum : unsigned { KnobDelay = 0, KnobDiffDelay = 1, KnobTapeDelay = 2, KnobReverbSmall = 4, KnobReverbMedium = 5, KnobReverbLarge = 6, KnobSpring = 7, KnobBPFilter = 10, KnobLimiter = 12, KnobPumper = 13, KnobTransient = 14, KnobNoiseGate = 15, KnobAmpSim = 16, KnobTubeDrive = 17, KnobSoftClipper = 18, KnobEnsemble = 19, KnobMultiChorus = 20, KnobPhaser = 21, KnobFlanger = 22, KnobVinyl = 26, KnobTapeEmu = 27 };
 bool is_reverb(unsigned fx) { return fx == KnobReverbSmall || fx == KnobReverbMedium || fx == KnobReverbLarge; }
 } // namespace
 
-bool KnobAir::decoded(unsigned fx) { return KnobAkai::decoded(fx) || is_reverb(fx) || fx == KnobDelay || fx == KnobDiffDelay || fx == KnobSpring || fx == KnobBPFilter || fx == KnobLimiter || fx == KnobAmpSim || fx == KnobPumper || fx == KnobTransient || fx == KnobNoiseGate || fx == KnobSoftClipper || fx == KnobTubeDrive || fx == KnobEnsemble || fx == KnobMultiChorus || fx == KnobPhaser || fx == KnobFlanger; }
+bool KnobAir::decoded(unsigned fx) { return KnobAkai::decoded(fx) || is_reverb(fx) || fx == KnobDelay || fx == KnobDiffDelay || fx == KnobSpring || fx == KnobBPFilter || fx == KnobLimiter || fx == KnobAmpSim || fx == KnobPumper || fx == KnobTransient || fx == KnobNoiseGate || fx == KnobSoftClipper || fx == KnobTubeDrive || fx == KnobEnsemble || fx == KnobMultiChorus || fx == KnobPhaser || fx == KnobFlanger || fx == KnobVinyl || fx == KnobTapeEmu; }
 
 // The lines are made and written once here at 96 kHz, so that picking an effect on the audio thread later only clears
 // memory already in use (a first write of new pages there took longer than a block).
 KnobAir::KnobAir() {
     limiter.reserve(96000); amp.reserve(96000); delay.reserve(96000); spring.reserve(96000); diff.reserve(96000); reverb.reserve(96000); chorus.reserve(96000);
     delay.prepare(96000); spring.prepare(96000); diff.prepare(96000); reverb.prepare(96000);
+    emu.prepare(96000, emulator_block);
     prepare(96000); prepare(44100);
 }
 
 void KnobAir::prepare(float r) {
     rate = r;
+    emu.prepare(r, emulator_block);
     flanger.prepare(r);
     phaser.prepare(r);
     tube.prepare(r);
@@ -2647,6 +2650,12 @@ void KnobAir::position(double beats) {
 void KnobAir::start(unsigned f, const float* values, unsigned count) {
     fx = decoded(f) ? f : ~0u;
     akai.start(fx, values, count);
+    if (fx == KnobVinyl || fx == KnobTapeEmu) { // a new plug-in: its preset, the knobs, then prepareToPlay
+        emu.random().state = 1;
+        emu.load(fx == KnobVinyl ? 7 : 6);
+        for (unsigned n = 0; n < 3 && n < count; ++n) emulator_set(n, values[n]);
+        emu.prepare(rate, emulator_block);
+    }
     if (fx == KnobFlanger) {
         for (unsigned n = 0; n < 5 && n < count; ++n) flanger.value[n] = values[n];
         flanger.prepare(rate);
@@ -2702,8 +2711,43 @@ void KnobAir::start(unsigned f, const float* values, unsigned count) {
     phase64 = 0;
 }
 
+// The hosts' parameters (VinylEmulatorFX / TapeEmulatorFX ctors 0x28c6f00.. / 0x28c5fd0, setter 0x28c36e0): a value v
+// 0..1 sets the part's parameter to min + v (max - min). Vinyl's Tone (0..100, lambda 0x28c6390): t = value / 100;
+// GlobalHP a x 0.71783 (1200 Hz on its 20 x 300^v scale) and GlobalLP b, a = 0 and b = 2 t below 0.5, else a = 2 t - 1
+// and b = 1.
+void KnobAir::emulator_set(unsigned n, float v) {
+    if (fx == KnobVinyl) {
+        if (n == 0) {
+            const float t = (100.0f * v) * 0.01f;
+            float a = 0, b = 0;
+            if (!(t < 0.0f)) {
+                if (t > 0.5f) {
+                    a = t > 1.0f ? 1.0f : std::fma(t, 2.0f, -1.0f);
+                    b = 1;
+                } else {
+                    b = t + t;
+                }
+            }
+            float hi;
+            const uint32_t hi_bits = 0x3f37c3b0u;
+            std::memcpy(&hi, &hi_bits, 4);
+            emu.set(8, std::fma(a, hi, 0.0f));
+            emu.set(9, std::fma(1.0f, b, 0.0f));
+        } else if (n == 1) {
+            emu.set(39, std::fma(v, 1.0f, 0.0f));
+        } else if (n == 2) {
+            emu.set(11, std::fma(v, 1.0f - 0.1f, 0.1f));
+        }
+    } else if (fx == KnobTapeEmu) {
+        if (n == 0) emu.set(52, std::fma(v, 1.0f - 0.1f, 0.1f));
+        else if (n == 1) emu.set(39, std::fma(v, 1.0f - 0.1f, 0.1f));
+        else if (n == 2) emu.set(11, std::fma(v, 1.0f - 0.2f, 0.2f));
+    }
+}
+
 void KnobAir::set(unsigned n, float v) {
-    if (KnobAkai::decoded(fx)) akai.set(n, v);
+    if (fx == KnobVinyl || fx == KnobTapeEmu) emulator_set(n, v);
+    else if (KnobAkai::decoded(fx)) akai.set(n, v);
     else if (fx == KnobFlanger) flanger.set(n, v);
     else if (fx == KnobPhaser) phaser.set(n, v);
     else if (fx == KnobTubeDrive) tube.set(n, v);
@@ -2727,6 +2771,10 @@ void KnobAir::process(float* l, float* r, unsigned n) {
     const double pos = pos_; // the beats at the first frame here
     pos_ += double(n) * (bpm_ / 60.0 / double(rate));
     if (fx == ~0u) return;
+    if (fx == KnobVinyl || fx == KnobTapeEmu) { // the JUCE host gives the part the whole buffer
+        for (unsigned at = 0; at < n; at += emulator_block) emu.process(l + at, r + at, std::min(n - at, emulator_block));
+        return;
+    }
     if (KnobAkai::decoded(fx)) {
         akai.process(l, r, n);
         if (fx == KnobTapeDelay) // its echoes (Feedbk up to 1.2) ring on as a delay's

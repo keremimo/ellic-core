@@ -207,6 +207,10 @@ public:
     // In place.
     void process(float* left, float* right, unsigned frames);
     AirRandom& random() { return rng; }
+    // The stock app's presets: 0-5 Pad FX Color's modes (Cassette, Flutter, Tube Amp, Vinyl, Saturation, Radio), 6 Knob
+    // FX's Tape Emulator, 7 its Vinyl Emulator; load() sets their 64 values in order, as the stock hosts do.
+    static const float* preset(unsigned k);
+    void load(unsigned k);
 
 private:
     struct Slot {

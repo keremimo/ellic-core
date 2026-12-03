@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #pragma once
 #include "melodee/engine/stock_akai.h"
+#include "melodee/engine/stock_flavour.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -432,6 +433,7 @@ struct StereoReverb {
 class KnobAir {
 public:
     static constexpr unsigned block = 64;
+    static constexpr unsigned emulator_block = 4096; // the emulators' H3 settings keep their default block
     static bool decoded(unsigned fx);
     KnobAir(); // sized for 96 kHz: no allocation after
     void prepare(float rate);
@@ -470,6 +472,9 @@ private:
     DiffusorDelay diff;
     StereoReverb reverb;
     KnobAkai akai;
+    // Vinyl and Tape Emulator: Akai's JUCE hosts around one AIR FlavourMKII (FINDINGS "Knob FX: the emulators").
+    void emulator_set(unsigned n, float v);
+    FlavourMKII emu;
 };
 
 } // namespace melodee::stock

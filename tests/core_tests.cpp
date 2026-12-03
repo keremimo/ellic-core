@@ -12611,12 +12611,61 @@ void stock_knob_akai() {
     }
 }
 
+// FlavourMKII's parts (engine/stock_flavour.h), the frames as the stock app's parts give them (their code run on the
+// Mac): ProfiledEQ's profile 29 at full depth on an impulse each side, ProfiledDistortion's model 0 on a 440 Hz sine,
+// VinylNoise at depth 0.9 with the generator at 5; and the Knob FX insert's Vinyl and Tape Emulator play.
+void stock_flavour() {
+    std::vector<float> il(4096, 0.0f), ir(4096, 0.0f), ol(4096), orr(4096);
+    il[0] = 1; ir[1000] = 0.5f;
+    {
+        stock::AirRandom g;
+        stock::ProfiledEQ eq(&g);
+        eq.set(0, 1); eq.set(2, 0.9354839f);
+        eq.prepare(44100, 64);
+        for (size_t i = 0; i < 4096; i += 64) eq.process(&il[i], &ir[i], &ol[i], &orr[i], 64);
+        CHECK(ol[0] == 0.149265453f && ol[1] == 0.444490552f && ol[10] == -0.00656605698f && ol[100] == -0.0122914892f &&
+              orr[1001] == 0.222245276f && orr[1100] == -0.00614574458f);
+    }
+    {
+        stock::AirRandom g;
+        stock::VinylNoise vn(&g);
+        g.state = 5;
+        vn.set(0, 0.9f);
+        vn.prepare(44100, 64);
+        for (size_t i = 0; i < 4096; i += 64) vn.process(&il[i], &ir[i], &ol[i], &orr[i], 64);
+        CHECK(ol[1000] == 0.0280960891f && orr[3000] == 0.0127165439f && ol[4000] == -0.00103171251f);
+    }
+    {
+        std::vector<float> sl(8192), sr(8192), dl(8192), dr(8192);
+        for (size_t i = 0; i < sl.size(); ++i) sl[i] = sr[i] = float(0.3 * std::sin(2 * 3.141592653589793 * 440 * double(i) / 44100));
+        stock::AirRandom g;
+        stock::ProfiledDistortion pd(&g);
+        pd.set(0, 0.5f); pd.set(2, 0); pd.set(3, 1);
+        pd.prepare(44100, 64);
+        for (size_t i = 0; i < sl.size(); i += 64) pd.process(&sl[i], &sr[i], &dl[i], &dr[i], 64);
+        CHECK(dl[100] == -0.00428419281f && dl[1000] == -0.0400263891f && dr[5000] == -0.290786326f && dr[8000] == -0.215830281f);
+    }
+    for (unsigned fx : {26u, 27u}) {
+        static stock::KnobAir k;
+        k.prepare(44100);
+        const float v[3] {0.5f, 0.5f, 0.3f};
+        k.start(fx, v, 3);
+        std::vector<float> l(44100), r(44100);
+        for (size_t i = 0; i < l.size(); ++i) l[i] = r[i] = float(0.3 * std::sin(2 * 3.141592653589793 * 220 * double(i) / 44100));
+        for (size_t i = 0; i < l.size(); i += 128) k.process(&l[i], &r[i], unsigned(std::min<size_t>(128, l.size() - i)));
+        double e = 0, peak = 0;
+        for (size_t i = 22050; i < l.size(); ++i) e += double(l[i]) * l[i], peak = std::max(peak, double(std::fabs(l[i])));
+        const double rms = std::sqrt(e / 22050);
+        CHECK(rms > 0.05 && rms < 0.5 && peak < 1.5);
+    }
+}
+
 // The Knob FX insert's AIR effects (engine/stock_air.h): Phaser at its defaults (Ninety) and at Tron, Feedback 0.7,
 // Tube Drive, Ensemble, Delay, Diff Delay, Spring Reverb and Noise Gate, an impulse each side, the frames as the stock app's parts give them (their code run on the Mac);
 // the insert in pieces of any size plays as in the stock app's 64-frame calls.
 void stock_knob_air() {
     using stock::KnobAir;
-    CHECK(KnobAir::decoded(15) && KnobAir::decoded(17) && KnobAir::decoded(19) && KnobAir::decoded(21) && KnobAir::decoded(22) && KnobAir::decoded(0) && KnobAir::decoded(7) && KnobAir::decoded(1) && KnobAir::decoded(20) && !KnobAir::decoded(9) && KnobAir::decoded(2) && !KnobAir::decoded(27));
+    CHECK(KnobAir::decoded(15) && KnobAir::decoded(17) && KnobAir::decoded(19) && KnobAir::decoded(21) && KnobAir::decoded(22) && KnobAir::decoded(0) && KnobAir::decoded(7) && KnobAir::decoded(1) && KnobAir::decoded(20) && !KnobAir::decoded(9) && KnobAir::decoded(2) && KnobAir::decoded(26) && KnobAir::decoded(27) && !KnobAir::decoded(25));
     auto impulse = [](std::vector<float>& l, std::vector<float>& r) {
         l.assign(4096, 0.0f); r.assign(4096, 0.0f); l[0] = 1; r[1000] = 0.5f;
     };
@@ -13157,6 +13206,7 @@ int main() {
     stock_pad_fx_values();
     stock_pad_fx_effects();
     stock_knob_air();
+    stock_flavour();
     stock_knob_akai();
     stock_pad_vocal();
     stock_knob_fx_list();
