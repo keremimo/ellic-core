@@ -65,6 +65,8 @@ struct AkaiSvf {
     void clear() { band[0] = band[1] = low[0] = low[1] = half[0] = half[1] = 0; dirty = true; }
     void coefficients(const AkaiRate& lib);
     void frame(float& l, float& r);
+    // filter type 2 (a stereo frame 0xe0c260): the input plus c x the first step's low pass, the same steps
+    void low_shelf(float& l, float& r, float c);
 };
 
 // Auto Wah ('Auto Wah', descriptor 0x75dff88; init 0xe24680, set 0xe24320, reset 0xe24610, process 0xe24480).
@@ -156,6 +158,90 @@ struct AkaiSampleDelay {
     void process(float* l, float* r, unsigned n);
 };
 
+// The library's filter-design code (0xe54a50..0xe58800) is Vinnie Falco's DSPFilters (MIT licence) in double
+// precision: its Biquad keeps a1, a2, b0, b1, b2 over a0, and its direct form II runs a section on w = x - a1 v1 - a2 v2
+// with a value alternating between -1e-8 and 1e-8 added at a cascade's first section (its denormal guard).
+struct AkaiBiquad {
+    double a1 = 0, a2 = 0, b0 = 1, b1 = 0, b2 = 0;
+};
+
+// A cascade of sections (DSPFilters' Cascade) with each side's states, run in double on one side's 64 frames.
+struct AkaiCascade {
+    int count = 0;
+    AkaiBiquad stage[4];
+    double v[2][4][2] {}; // side, section: v1, v2
+    double ac[2] {1e-8, 1e-8};
+    // DSPFilters' ChebyshevII::LowPass: `order` poles (even, at most 8), the stop band from `cutoff` Hz `stop_db` down.
+    void cheby2_low_pass(int order, double rate, double cutoff, double stop_db);
+    void block(float* x, unsigned side); // 64 frames of one side, in place; the sections' signal kept in double
+};
+
+// One section of DSPFilters' RBJ designs, its output rounded to single precision each frame.
+struct AkaiSection {
+    AkaiBiquad c;
+    double v[2][2] {};
+    double ac[2] {1e-8, 1e-8};
+    void low_pass(double rate, double cutoff, double q);
+    void band_shelf(double rate, double centre, double gain_db, double octaves);
+    void block(float* x, unsigned side);
+};
+
+// Vintage (VintageEmulationInsert: four of the library's descriptors behind one Type, each run by its own
+// AkaiInsertEffect; FINDINGS "Knob FX: the emulators", Vintage).
+// MPC3000 ('MPC3000', 0x75e2490; init 0xe3b590, reset 0xe3b550, process 0xe3b4e0): each sample clipped to +-1, else cut
+// to 16 bits; then an 8-pole Chebyshev II low pass, 60 dB down from 0.47 x the rate (at most 20700 Hz).
+struct AkaiMpc3000 {
+    AkaiCascade filter;
+    void reset(float rate);
+    void process(float* lr);
+};
+// MPC60 ('MPC60', 0x75e2530; init 0xe3b760, reset 0xe3b720, process 0xe3b640): clipped, else cut to 16 bits with the
+// low 2, 3 or 4 bits cleared by the level; then a +3 dB band shelf at 98 Hz (1.4142 octaves), a low pass at 0.47 x the
+// rate (at most 17000 Hz, Q 1.41421356) and a 6-pole Chebyshev II low pass 20 dB down from 0.47 x the rate (at most
+// 20000 Hz).
+struct AkaiMpc60 {
+    AkaiSection shelf, low;
+    AkaiCascade filter;
+    void reset(float rate);
+    void process(float* lr);
+};
+// SP1200 ('SP1200', 0x75e4338; reset 0xe4ed20, process 0xe4ee60): the library's state-variable filter as a low shelf
+// (type 2: x - 0.30016 x its low pass, at 85 Hz), the soft clip and 12 bits; four times up (linear, then two two-pole
+// low passes at 16 kHz), held at 26000 / rate a step of the four times rate, two more low passes, every fourth kept;
+// the soft clip and 12 bits again.
+struct AkaiSp1200 {
+    AkaiSvf shelf;
+    float lp[6] {}; // the low passes' coefficients (0xe31600, a global of the library)
+    float up[2][4] {}, down[2][4] {};
+    float last[2] {}, in[2] {}, held[2] {}, phase = 0, step = 0;
+    void reset(const AkaiRate& lib);
+    void process(float* lr, const AkaiRate& lib);
+};
+// SP1200 ring ('SP1200 ring', 0x75e42c0; init 0xe4ead0, set 0xe4e9d0, reset 0xe4e8a0, process 0xe4e8f0). Values:
+// DryWet (0..100), Decim (0..100), BitReduc (4..32). A held sample follows the input at (1 - 0.8 Decim)^4 a frame,
+// cut to BitReduc bits.
+struct AkaiSpRing {
+    int value[3] {92, 6, 8};
+    float wet = 0.92f, step = 1, inv = 1, bits = 8, held[2] {}, phase = 0;
+    void set(unsigned n, int v);
+    void reset();
+    void process(float* lr);
+};
+// The four as the insert holds them, each with its own AkaiInsertEffect (block and place); Type picks the one played.
+struct AkaiVintage {
+    AkaiMpc3000 mpc3000;
+    AkaiMpc60 mpc60;
+    AkaiSp1200 sp1200;
+    AkaiSpRing ring;
+    struct Host {
+        float in[128] {}, out[128] {};
+        unsigned at = 0;
+    } host[4];
+    unsigned type = 3; // 0 MPC3000, 1 MPC60, 2 SP1200, 3 SP1200 ring
+    void reset(const AkaiRate& lib);
+    void process(float* l, float* r, unsigned n, const AkaiRate& lib);
+};
+
 // The Knob FX insert's Akai plug-ins as the stock app's AkaiInsertEffect plays them: the effect's list index
 // (stock_knob_fx.h) and its state's values (0..1, the state's order).
 class KnobAkai {
@@ -179,9 +265,11 @@ private:
     AkaiBusComp comp;
     AkaiSampleDelay sdelay;
     AkaiTapeDelay tape;
+    AkaiVintage vintage;
     std::vector<float> tape_lines;
     double bpm = 120;
     void run();
+    void set_vintage(unsigned n, float v);
 };
 
 } // namespace melodee::stock

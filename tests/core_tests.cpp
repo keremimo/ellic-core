@@ -12542,7 +12542,7 @@ void stock_pad_fx_effects() {
 }
 
 // The Knob FX insert's Akai plug-ins (engine/stock_akai.h): Auto-Pan (DryWet 0.88, Rate 1), Auto-Wah, Tape Delay, Bus
-// Compressor and Sample Delay on impulses, the frames as the stock app's plug-ins and AkaiInsertEffect give them
+// Compressor, Sample Delay and Vintage's four types on impulses, the frames as the stock app's plug-ins and AkaiInsertEffect give them
 // (their code run on the Mac), one 64-frame block late (Sample Delay not); in pieces of 100 frames the same.
 void stock_knob_akai() {
     using stock::KnobAir;
@@ -12596,6 +12596,27 @@ void stock_knob_akai() {
         a.start(11, v, 7);
         for (size_t i = 0; i < l.size(); i += 100) a.process(&l[i], &r[i], unsigned(std::min<size_t>(100, l.size() - i)));
         CHECK(l[64] == 4.050815105438232f && r[1064] == 2.025407552719116f && l[3064] == 1.012703776359558f && r[3064] == -1.012703776359558f);
+    }
+    for (unsigned piece : {64u, 100u}) { // Vintage: MPC3000, MPC60, SP1200, SP1200 ring at the stock run's 1.0, 0.1, 0.6
+        float out[4][7];
+        const unsigned at[7] {64, 65, 70, 1064, 1066, 1100, 3200};
+        for (unsigned type = 0; type < 4; ++type) {
+            std::vector<float> l(4096, 0.0f), r(4096, 0.0f);
+            l[0] = 1; r[1000] = 0.5f; l[3000] = 0.25f; r[3000] = -0.25f;
+            KnobAir a; a.prepare(44100);
+            const float v[4] {float(type) / 3.0f, 1.0f, 0.1f, 0.6f};
+            a.start(25, v, 4);
+            for (size_t i = 0; i < l.size(); i += piece) a.process(&l[i], &r[i], unsigned(std::min<size_t>(piece, l.size() - i)));
+            for (unsigned k = 0; k < 7; ++k) out[type][k] = (k >= 3 && k <= 5) ? r[at[k]] : l[at[k]];
+            CHECK(l[63] == 0);
+        }
+        CHECK(out[0][0] == 0.5819595456123352f && out[0][1] == 0.6245435476303101f && out[0][2] == 0.14159736037254333f &&
+              out[0][4] == -0.13647869229316711f && out[0][6] == 0.00010560798546066508f);
+        CHECK(out[1][0] == 0.5310940146446228f && out[1][4] == -0.1315622180700302f && out[1][5] == 0.0034605260007083416f &&
+              out[1][6] == -0.0003128379466943443f);
+        CHECK(out[2][0] == 0 && out[2][2] == -0.3579210937023163f && out[2][4] == 0.01025421917438507f &&
+              out[2][6] == -0.0004882961511611938f);
+        CHECK(out[3][3] == 0.07634544372558594f && out[3][4] == 0.018566131591796875f && out[3][5] == 0);
     }
     { // Sample Delay (not late; the stock app's own code nulls stock run kf's takes exactly): Left 0.13, Right 0.63 at
       // 44.1 kHz read 1433 and 6945 frames back; at the start the dry sound fades into the delayed one over 512 frames
@@ -12665,7 +12686,7 @@ void stock_flavour() {
 // the insert in pieces of any size plays as in the stock app's 64-frame calls.
 void stock_knob_air() {
     using stock::KnobAir;
-    CHECK(KnobAir::decoded(15) && KnobAir::decoded(17) && KnobAir::decoded(19) && KnobAir::decoded(21) && KnobAir::decoded(22) && KnobAir::decoded(0) && KnobAir::decoded(7) && KnobAir::decoded(1) && KnobAir::decoded(20) && !KnobAir::decoded(9) && KnobAir::decoded(2) && KnobAir::decoded(26) && KnobAir::decoded(27) && !KnobAir::decoded(25));
+    CHECK(KnobAir::decoded(15) && KnobAir::decoded(17) && KnobAir::decoded(19) && KnobAir::decoded(21) && KnobAir::decoded(22) && KnobAir::decoded(0) && KnobAir::decoded(7) && KnobAir::decoded(1) && KnobAir::decoded(20) && !KnobAir::decoded(9) && KnobAir::decoded(2) && KnobAir::decoded(26) && KnobAir::decoded(27) && KnobAir::decoded(25) && !KnobAir::decoded(9));
     auto impulse = [](std::vector<float>& l, std::vector<float>& r) {
         l.assign(4096, 0.0f); r.assign(4096, 0.0f); l[0] = 1; r[1000] = 0.5f;
     };

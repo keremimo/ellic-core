@@ -18,7 +18,7 @@ float one_pole(double w, float rate) {
 // A value as the library reads it (0xe086a0) for its kinds 2 and 3: a hundredth of the whole number.
 float hundredth(int v) { return float(v) * 0.01f; }
 // Knob FX's index of each plug-in
-enum : unsigned { KnobTapeDelay = 2, KnobSampleDelay = 3, KnobBusComp = 11, KnobAutoWah = 23, KnobAutoPan = 24 };
+enum : unsigned { KnobTapeDelay = 2, KnobSampleDelay = 3, KnobBusComp = 11, KnobAutoWah = 23, KnobAutoPan = 24, KnobVintage = 25 };
 // (2 - c) - sqrt((1 - c)(3 - c)) of c = cos(w / rate), all in double (0xe2b5b0)
 float one_pole_d(double w, float rate) {
     const double c = std::cos(w / double(rate));
@@ -86,6 +86,23 @@ void AkaiSvf::frame(float& l, float& r) {
         const float lo2 = fma(g, b1, lo);
         const float b2 = fma(gh, x - lo, d * b1);
         *in[s] = b1;
+        band[s] = b2;
+        low[s] = lo2;
+        half[s] = m;
+    }
+}
+
+void AkaiSvf::low_shelf(float& l, float& r, float c) {
+    const float gh = g * h, d = fma(-gh, g + k, 1.0f);
+    float* in[2] {&l, &r};
+    for (unsigned s = 0; s < 2; ++s) {
+        const float x = *in[s];
+        const float m = (x + half[s]) * 0.5f;
+        const float lo = fma(g, band[s], low[s]);
+        const float b1 = fma(gh, m - low[s], d * band[s]);
+        const float lo2 = fma(g, b1, lo);
+        const float b2 = fma(gh, x - lo, d * b1);
+        *in[s] = fma(c, lo, x);
         band[s] = b2;
         low[s] = lo2;
         half[s] = m;
@@ -593,6 +610,347 @@ void AkaiTapeDelay::process(float* lr, const AkaiRate& lib) {
     }
 }
 
+// Vintage (stock_akai.h). The filter-design code is DSPFilters' (MIT licence) as the stock library builds it, its
+// fused steps kept.
+namespace {
+constexpr double pi_d = 3.141592653589793;
+double fmad(double a, double b, double c) { return std::fma(a, b, c); }
+// The complex division (__divdc3) by Smith's method
+void complex_div(double a, double b, double c, double d, double& re, double& im) {
+    if (std::fabs(c) >= std::fabs(d)) {
+        const double r = d / c, den = c + d * r;
+        re = (a + b * r) / den;
+        im = (b - a * r) / den;
+    } else {
+        const double r = c / d, den = c * r + d;
+        re = (a * r + b) / den;
+        im = (b * r - a) / den;
+    }
+}
+// x clipped to +-1 (the clip's values), else cut to 16 bits with `mask` kept: trunc(32767 x) / 32767
+// A float to a whole number as the machine's conversion does it: toward zero, at most the int's range, NaN 0
+int to_int(float x) {
+    if (!(x == x)) return 0;
+    if (x >= 2147483648.0f) return 2147483647;
+    if (x <= -2147483648.0f) return -2147483647 - 1;
+    return int(x);
+}
+float cut16(float x, int mask, float hi, float lo) {
+    if (x > 1.0f) return hi;
+    if (x < -1.0f) return lo;
+    const int n = to_int(x * 32767.0f) & 0xffff;
+    return float((n >= 0x8000 ? n - 0x10000 : n) & mask) / 32767.0f;
+}
+constexpr float mpc60_hi = 0x1.ffc4p-1f, mpc60_lo = -0x1.0002p+0f; // 0x3f7fe200, 0xbf800100
+} // namespace
+
+// ChebyshevII::AnalogLowPass::design (0xe564b0), LowPassTransform (0xe56f70), Cascade::setLayout (0xe55900): each
+// pole pair and its zeros one section, the first scaled to unity at 0 Hz.
+void AkaiCascade::cheby2_low_pass(int order, double rate, double cutoff, double stop_db) {
+    const double eps = std::sqrt(1.0 / (std::exp(stop_db * 0.1 * 2.302585092994046) - 1.0));
+    const double ie = 1.0 / eps;
+    const double v0 = std::log(ie + std::sqrt(fmad(ie, ie, 1.0))) / double(order);
+    const double sinh_v0 = -std::sinh(v0), cosh_v0 = std::cosh(v0);
+    const double fn = pi_d / double(order + order);
+    const double f = std::tan(cutoff / rate * pi_d);
+    count = std::min(order / 2, 4);
+    double top = 1, bottom = 1;
+    for (int i = 0; i < count; ++i) {
+        const double w = double(1 - order + 2 * i) * fn;
+        const double b = std::sin(w) * cosh_v0, a = std::cos(w) * sinh_v0;
+        const double d2 = fmad(a, a, b * b);
+        const double zero = 1.0 / std::cos(double(2 * i + 1) * fn);
+        const double pr = a / d2, pi = b / d2;
+        double qr, qi, zr, zi;
+        complex_div(fmad(f, pr, 1.0), f * pi, fmad(-f, pr, 1.0), -(f * pi), qr, qi);
+        complex_div(fmad(f, 0.0, 1.0), f * zero, fmad(-f, 0.0, 1.0), -(f * zero), zr, zi);
+        AkaiBiquad& s = stage[i];
+        s.a1 = qr * -2.0;
+        s.a2 = fmad(qr, qr, qi * qi);
+        s.b0 = 1.0;
+        s.b1 = zr * -2.0;
+        s.b2 = fmad(zr, zr, zi * zi);
+        top *= (s.b0 + s.b1) + s.b2;
+        bottom *= (1.0 + s.a1) + s.a2;
+    }
+    const double scale = 1.0 / std::fabs(top / bottom);
+    stage[0].b0 *= scale;
+    stage[0].b1 *= scale;
+    stage[0].b2 *= scale;
+}
+
+// DirectFormII (0xe51f50, 0xe52f50): the alternating guard on the first section's input, the sections in double.
+void AkaiCascade::block(float* x, unsigned side) {
+    double& g = ac[side];
+    for (unsigned i = 0; i < 64; ++i) {
+        const double guard = g;
+        g = -g;
+        double y = double(x[i]);
+        for (int k = 0; k < count; ++k) {
+            const AkaiBiquad& s = stage[k];
+            double* v = this->v[side][k];
+            double w = fmad(-s.a1, v[0], y);
+            w = fmad(-s.a2, v[1], w);
+            w = k == 0 ? w - guard : w + 0.0;
+            y = fmad(v[1], s.b2, fmad(w, s.b0, v[0] * s.b1));
+            v[1] = v[0];
+            v[0] = w;
+        }
+        x[i] = float(y);
+    }
+}
+
+// RBJ::LowPass (0xe57cc0): w = 2 pi f / rate, alpha = sin w / 2Q.
+void AkaiSection::low_pass(double rate, double cutoff, double q) {
+    const double w = cutoff * 6.283185307179586 / rate;
+    const double sn = std::sin(w), cs = std::cos(w);
+    const double alpha = sn / (q + q);
+    const double a0 = alpha + 1.0, b1 = 1.0 - cs, b0 = b1 * 0.5;
+    c.a1 = cs * -2.0 / a0;
+    c.a2 = (1.0 - alpha) / a0;
+    c.b0 = b0 / a0;
+    c.b1 = b1 / a0;
+    c.b2 = b0 / a0;
+}
+
+// RBJ::BandShelf (0xe58170): A = 10^(dB / 40), alpha = sin w sinh(ln 2 / 2 x octaves x w / sin w).
+void AkaiSection::band_shelf(double rate, double centre, double gain_db, double octaves) {
+    const double a = std::pow(10.0, gain_db / 40.0);
+    const double w = centre * 6.283185307179586 / rate;
+    const double sn = std::sin(w), cs = std::cos(w);
+    const double al = std::sinh(octaves * 0.34657359027997264 * w / sn) * sn;
+    const double a0 = al / a + 1.0;
+    c.a1 = cs * -2.0 / a0;
+    c.a2 = (1.0 - al / a) / a0;
+    c.b0 = fmad(a, al, 1.0) / a0;
+    c.b1 = cs * -2.0 / a0;
+    c.b2 = fmad(-a, al, 1.0) / a0;
+}
+
+void AkaiSection::block(float* x, unsigned side) {
+    double& g = ac[side];
+    double* s = v[side];
+    for (unsigned i = 0; i < 64; ++i) {
+        const double guard = g;
+        g = -g;
+        double w = fmad(-c.a1, s[0], double(x[i]));
+        w = fmad(-c.a2, s[1], w) - guard;
+        x[i] = float(fmad(c.b2, s[1], fmad(w, c.b0, c.b1 * s[0])));
+        s[1] = s[0];
+        s[0] = w;
+    }
+}
+
+// MPC3000: set (0xe51f10) at the library's rate
+void AkaiMpc3000::reset(float rate) {
+    const double r = double(rate);
+    filter.cheby2_low_pass(8, r, std::fmin(r * 0.47, 20700.0), 60.0);
+}
+
+void AkaiMpc3000::process(float* lr) {
+    float side[2][64];
+    for (unsigned i = 0; i < 64; ++i)
+        for (unsigned s = 0; s < 2; ++s) side[s][i] = cut16(lr[2 * i + s], ~0, 1.0f, -1.0f);
+    filter.block(side[0], 0);
+    filter.block(side[1], 1);
+    for (unsigned i = 0; i < 64; ++i)
+        for (unsigned s = 0; s < 2; ++s) lr[2 * i + s] = side[s][i];
+}
+
+// MPC60: set (0xe52bc0) at the library's rate
+void AkaiMpc60::reset(float rate) {
+    const double r = double(rate), top = r * 0.47;
+    shelf.band_shelf(r, 98.0, 3.0, 1.4142);
+    low.low_pass(r, top > 17000.0 ? 17000.0 : top, 1.4142135623730951);
+    filter.cheby2_low_pass(6, r, std::fmin(top, 20000.0), 20.0);
+}
+
+void AkaiMpc60::process(float* lr) {
+    float side[2][64];
+    for (unsigned i = 0; i < 64; ++i)
+        for (unsigned s = 0; s < 2; ++s) {
+            const float x = lr[2 * i + s], a = std::fabs(x);
+            const int mask = a < 0x1.0002p-2f ? ~3 : a < 0x1.0002p-1f ? ~7 : ~15; // 0x3e800100, 0x3f000100
+            side[s][i] = cut16(x, mask, mpc60_hi, mpc60_lo);
+        }
+    for (unsigned s = 0; s < 2; ++s) {
+        shelf.block(side[s], s);
+        low.block(side[s], s);
+        filter.block(side[s], s);
+    }
+    for (unsigned i = 0; i < 64; ++i)
+        for (unsigned s = 0; s < 2; ++s) lr[2 * i + s] = side[s][i];
+}
+
+namespace {
+// SP1200's two two-pole low passes on one side's four rows of 64 (0xe317c0), the library's steps as they are (with
+// the 1e-18 it adds and takes away); each row's output negated.
+void sp_low_passes(float* st, float* x0, const float* lp) {
+    float* x1 = x0 + 64;
+    float* x2 = x0 + 128;
+    float* x3 = x0 + 192;
+    const float r16 = lp[0], r7 = lp[2], r6 = lp[5], r0 = 0x1.2725dep-60f; // 0x219392ef
+    float r2 = st[0], r18 = st[1], r1 = st[2], r17 = st[3];
+    float r3, r4, r5, r19, r20, r21;
+    for (unsigned i = 0; i < 64; ++i) {
+        r19 = x0[i]; r4 = fma(r16, r2, r18); r5 = fma(r6, r2, r0); r3 = fma(r6, r1, r0); r1 = fma(r16, r1, r17);
+        r2 = x1[i]; r18 = r18 + r19; r20 = x2[i]; r19 = x3[i]; r18 = r18 + r0; r17 = r17 - r4; r2 = r4 + r2; r5
+        = r5 - r0; r3 = r3 - r0; r21 = -r1; r18 = r18 - r0; r17 = r17 + r0; r2 = r2 + r0; x0[i] = r21; r5 =
+        fma(-r7, r18, r5); r17 = r17 - r0; r18 = r2 - r0; r3 = fma(-r7, r17, r3); r4 = fma(r16, r5, r4); r2 =
+        fma(r6, r5, r0); r17 = fma(r6, r3, r0); r3 = fma(r16, r3, r1); r2 = r2 - r0; r1 = r1 - r4; r2 = fma(-r7,
+        r18, r2); r5 = r4 + r20; r1 = r1 + r0; r17 = r17 - r0; r18 = -r3; r5 = r5 + r0; r1 = r1 - r0; r4 =
+        fma(r16, r2, r4); r2 = fma(r6, r2, r0); x1[i] = r18; r5 = r5 - r0; r17 = fma(-r7, r1, r17); r18 = r3 -
+        r4; r2 = r2 - r0; r2 = fma(-r7, r5, r2); r5 = r4 + r19; r1 = fma(r6, r17, r0); r3 = fma(r16, r17, r3);
+        r17 = r18 + r0; r5 = r5 + r0; r17 = r17 - r0; r18 = fma(r16, r2, r4); r4 = r5 - r0; r2 = fma(r6, r2,
+        r0); r1 = r1 - r0; r5 = -r3; r1 = fma(-r7, r17, r1); x2[i] = r5; r5 = r3 - r18; r2 = r2 - r0; r2 =
+        fma(-r7, r4, r2); r17 = fma(r16, r1, r3); r1 = fma(r6, r1, r0); r3 = r5 + r0; r3 = r3 - r0; r4 = -r17;
+        r1 = r1 - r0; r1 = fma(-r7, r3, r1); x3[i] = r4;
+    }
+    st[0] = r2;
+    st[1] = r18;
+    st[2] = r1;
+    st[3] = r17;
+}
+// The soft clip, then 12 bits (the 16-bit cut with the low 4 cleared)
+float sp_cut(float x) { return cut16(tape_clip(x), ~15, mpc60_hi, mpc60_lo); }
+} // namespace
+
+// SP1200 reset (0xe4ed20): the shelf at 0.02 x (top / 0.02)^k with log(k) 8.3546 (85 Hz), the low passes (0xe31600 for
+// 4 x the rate at 16 kHz: g = 2 tan(pi f / 4 rate) and the two-pole's terms with Q 1 / sqrt 2), the step.
+void AkaiSp1200::reset(const AkaiRate& lib) {
+    const float half = lib.rate * 0.5f;
+    const float top = half >= 22050.0f ? 1102500.0f : half / 0.02f;
+    shelf.clear();
+    shelf.freq = 0x1.0b597ep+3f / std::log(top); // 0x4105acbf
+    shelf.res = 0;
+    float fc = 16000.0f;
+    if (double(fc) > double(lib.rate) * 0.5) fc = lib.rate * 0.5f;
+    const float g = float(std::tan(double(fc * 0x1.921fb6p+1f / (4.0f * lib.rate))) * 2.0);
+    const float hg = g * 0.5f;
+    const float d = 1.0f / fma(hg + 0x1.6a09e6p+0f, hg, 1.0f);
+    const float g2 = g * d, g3 = g2 * 0.5f;
+    const float e = fma(d, 0x1.6a09e6p+0f, g3);
+    lp[0] = g;
+    lp[1] = hg;
+    lp[2] = g2;
+    lp[3] = g3;
+    lp[4] = -g2;
+    lp[5] = fma(-e, g, 1.0f);
+    for (auto& s : up) std::fill(std::begin(s), std::end(s), 0.0f);
+    for (auto& s : down) std::fill(std::begin(s), std::end(s), 0.0f);
+    last[0] = last[1] = in[0] = in[1] = held[0] = held[1] = phase = 0;
+    step = 26000.0f / lib.rate;
+}
+
+void AkaiSp1200::process(float* lr, const AkaiRate& lib) {
+    if (shelf.dirty) shelf.coefficients(lib);
+    for (unsigned i = 0; i < 64; ++i) shelf.low_shelf(lr[2 * i], lr[2 * i + 1], -0x1.335c9ep-2f); // 0xbe99ae4f
+    for (unsigned i = 0; i < 128; ++i) lr[i] = sp_cut(lr[i]);
+    // four times up: the last frame, then 3 / 4, 1 / 2 and 1 / 4 of the way to this one
+    float rows[2][256];
+    for (unsigned s = 0; s < 2; ++s) {
+        float prev = last[s];
+        for (unsigned i = 0; i < 64; ++i) {
+            const float x = lr[2 * i + s];
+            rows[s][i] = prev;
+            rows[s][64 + i] = fma(prev, 0.75f, 0.25f * x);
+            rows[s][128 + i] = fma(prev, 0.5f, 0.5f * x);
+            rows[s][192 + i] = fma(prev, 0.25f, 0.75f * x);
+            prev = x;
+        }
+        last[s] = prev;
+        sp_low_passes(up[s], rows[s], lp);
+    }
+    // held at the step: where the phase passes a whole number, the held value moves to the input that fraction of
+    // the way from the last
+    float p = phase;
+    for (unsigned i = 0; i < 64; ++i)
+        for (unsigned k = 0; k < 4; ++k) {
+            p = step + p;
+            double whole = 0;
+            const float f = float(std::modf(double(p), &whole));
+            const float x[2] {rows[0][64 * k + i], rows[1][64 * k + i]};
+            if (whole != 0.0) {
+                const float o = 1.0f - f;
+                held[0] = fma(x[0], f, o * in[0]);
+                held[1] = fma(x[1], f, in[1] * o);
+            }
+            rows[0][64 * k + i] = held[0];
+            rows[1][64 * k + i] = held[1];
+            in[0] = x[0];
+            in[1] = x[1];
+            p = f;
+        }
+    phase = p;
+    for (unsigned s = 0; s < 2; ++s) sp_low_passes(down[s], rows[s], lp);
+    for (unsigned i = 0; i < 64; ++i) {
+        lr[2 * i] = sp_cut(rows[0][i]);
+        lr[2 * i + 1] = sp_cut(rows[1][i]);
+    }
+}
+
+// SP1200 ring: a value as the library reads it (0xe086a0, kinds 2 and 3: a hundredth of the whole number)
+void AkaiSpRing::set(unsigned n, int v) {
+    static constexpr int lo[3] {0, 0, 4}, hi[3] {100, 100, 32};
+    if (n > 2) return;
+    value[n] = std::clamp(v, lo[n], hi[n]);
+    const float x = hundredth(value[n]);
+    if (n == 0) wet = x;
+    else if (n == 1) {
+        const float a = fma(-x, 0.8f, 1.0f);
+        step = (a * a) * (a * a);
+        inv = 1.0f / step;
+    } else bits = x * 100.0f;
+}
+
+void AkaiSpRing::reset() { held[0] = held[1] = phase = 0; }
+
+void AkaiSpRing::process(float* lr) {
+    const float scale = float(int32_t(uint32_t(1) << ((to_int(bits) - 1) & 31))), unit = 1.0f / scale, dry = 1.0f - wet;
+    for (unsigned i = 0; i < 64; ++i) {
+        const float x0 = lr[2 * i], x1 = lr[2 * i + 1];
+        phase = phase + step;
+        if (phase > 1.0f) {
+            phase = phase - 1.0f;
+            const float f = inv * phase, o = 1.0f - f;
+            held[0] = fma(o, held[0], x0 * f);
+            held[1] = fma(o, held[1], x1 * f);
+        }
+        const float q1 = float(to_int(scale * held[1])) * unit, q0 = float(to_int(scale * held[0])) * unit;
+        lr[2 * i + 1] = fma(x1, dry, wet * q1);
+        lr[2 * i] = fma(x0, dry, q0 * wet);
+    }
+}
+
+// The holder's prepare (0x253b400): every one of the four reset (their AkaiInsertEffect's prepare)
+void AkaiVintage::reset(const AkaiRate& lib) {
+    mpc3000.reset(lib.rate);
+    mpc60.reset(lib.rate);
+    sp1200.reset(lib);
+    ring.reset();
+}
+
+// The insert's process (0x29a2fa0): the Type's one, by its own AkaiInsertEffect (64 frames, one block late)
+void AkaiVintage::process(float* l, float* r, unsigned n, const AkaiRate& lib) {
+    Host& h = host[type];
+    for (unsigned i = 0; i < n; ++i) {
+        const float x0 = l[i], x1 = r[i];
+        const float y0 = h.out[2 * h.at], y1 = h.out[2 * h.at + 1];
+        l[i] = std::fabs(y0) < 1e-16f ? 0.0f : y0;
+        r[i] = std::fabs(y1) < 1e-16f ? 0.0f : y1;
+        h.in[2 * h.at] = x0;
+        h.in[2 * h.at + 1] = x1;
+        if (++h.at == 64) {
+            if (type == 0) mpc3000.process(h.in);
+            else if (type == 1) mpc60.process(h.in);
+            else if (type == 2) sp1200.process(h.in, lib);
+            else ring.process(h.in);
+            std::copy(std::begin(h.in), std::end(h.in), std::begin(h.out));
+            h.at = 0;
+        }
+    }
+}
+
 KnobAkai::KnobAkai() : tape_lines(2 * size_t(AkaiTapeDelay::line_size), 0.0f) {
     tape.line[0] = tape_lines.data();
     tape.line[1] = tape_lines.data() + AkaiTapeDelay::line_size;
@@ -605,7 +963,7 @@ void KnobAkai::tempo(double b) {
     tape.tempo(bpm, lib);
 }
 
-bool KnobAkai::decoded(unsigned fx) { return fx == KnobAutoPan || fx == KnobAutoWah || fx == KnobBusComp || fx == KnobSampleDelay || fx == KnobTapeDelay; }
+bool KnobAkai::decoded(unsigned fx) { return fx == KnobAutoPan || fx == KnobAutoWah || fx == KnobBusComp || fx == KnobSampleDelay || fx == KnobTapeDelay || fx == KnobVintage; }
 
 void KnobAkai::prepare(float rate) {
     lib.prepare(rate);
@@ -614,6 +972,7 @@ void KnobAkai::prepare(float rate) {
         if (fx == KnobAutoWah) wah.reset(lib);
         if (fx == KnobBusComp) comp.reset(lib);
         if (fx == KnobSampleDelay) sdelay.prepare(rate);
+        if (fx == KnobVintage) vintage.reset(lib);
         if (fx == KnobTapeDelay) {
             tape.tempo(bpm, lib);
             tape.reset(lib);
@@ -662,6 +1021,13 @@ void KnobAkai::start(unsigned f, const float* values, unsigned count) {
         }
         tape.tempo(bpm, lib);
         tape.reset(lib);
+    } else if (fx == KnobVintage) {
+        vintage = AkaiVintage {};
+        vintage.reset(lib); // the four made (init) and prepared by the holder
+        vintage.ring.set(0, 92);
+        vintage.ring.set(1, 6);
+        vintage.ring.set(2, 8);
+        for (unsigned n = 0; n < 4 && n < count; ++n) set_vintage(n, values[n]);
     } else if (fx == KnobSampleDelay) {
         sdelay.value[0] = count > 0 ? values[0] : 0.05f;
         sdelay.value[1] = count > 1 ? values[1] : 0.0f;
@@ -681,6 +1047,16 @@ void KnobAkai::set(unsigned n, float v) {
         const unsigned d = tape_order[n];
         tape.set(d, d == 1 ? whole(v, 6, 14) : whole(v, 0, 100), lib);
     } else if (fx == KnobSampleDelay) sdelay.set(n, v);
+    else if (fx == KnobVintage) set_vintage(n, v);
+}
+
+// VintageEmulationInsert's values (its lambdas, 0x29a2080 ..): 0 Type, a choice of four (the holder's current one);
+// 1-3 the ring's DryWet and Decim (0..100, passed as a hundredth) and BitReduc (4..32, passed as (v - 4) / 28), each
+// then the host's whole number.
+void KnobAkai::set_vintage(unsigned n, float v) {
+    if (n == 0) vintage.type = unsigned(std::clamp(int(std::floor(std::fmin(std::fmax(v, 0.0f), 1.0f) * 3.0f + 0.5f)), 0, 3));
+    else if (n == 1 || n == 2) vintage.ring.set(n - 1, whole((v * 100.0f) * 0.01f, 0, 100));
+    else if (n == 3) vintage.ring.set(2, whole(((v * 28.0f + 4.0f) - 4.0f) / 28.0f, 4, 32));
 }
 
 void KnobAkai::run() {
@@ -705,6 +1081,7 @@ void KnobAkai::run() {
 void KnobAkai::process(float* l, float* r, unsigned n) {
     if (fx == ~0u) return;
     if (fx == KnobSampleDelay) { sdelay.process(l, r, n); return; }
+    if (fx == KnobVintage) { vintage.process(l, r, n, lib); return; }
     for (unsigned i = 0; i < n; ++i) {
         const float x0 = l[i], x1 = r[i];
         const float y0 = out[2 * at], y1 = out[2 * at + 1];
