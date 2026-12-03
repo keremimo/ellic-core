@@ -141,4 +141,53 @@ private:
     int timer[2] {1, 1}, period[2] {1, 1};
 };
 
+// Air::H3M::ProfiledDistortion: a model's three tube stages (waveshapers, folds, a slew, an integrator) between split
+// filters and shelves, its drive wandering at random. Parameters 0..1: DistMasterDrive, DistVary, DistModel (0..9),
+// DistMix, DistSplitHP, DistSplitLP, DistSmooth, and 7 the depth offset; 8-60 a model's values (set by DistModel), 61
+// DistOversample. Purist carries the models a stock preset reaches (0, 2, 3, 5, 7); the others play model 0. Tube 3's
+// modes 3 and 8 (no carried model uses them) play as its mode 0 path.
+class ProfiledDistortion {
+public:
+    static constexpr unsigned count = 7;
+    static constexpr unsigned values = 72;
+    explicit ProfiledDistortion(AirRandom* random) : rng(random) {}
+    void prepare(float rate, unsigned block);
+    void set(unsigned n, float v);
+    float value(unsigned n) const { return n < values ? p[n] : 0.0f; }
+    void process(const float* in_l, const float* in_r, float* out_l, float* out_r, unsigned frames);
+
+private:
+    struct Tube {
+        bool on = false, soft_off = false, lp_on = false, gliding = false;
+        int mode = 0;
+        float drive = 0, soft = 0, k1 = 0, k2 = 0, k3 = 0, soft2 = 0, lim = 1, g_to[2] {}, out_to = 0, g[2] {}, out = 0;
+        float bias = 0, b44 = 1, b48 = 0, volcomp = 1, thresh = 1, vol = 1, lp_hz = 20000;
+        AirBiquad lp[2];
+    };
+    void load_model();
+    void soft_coefs(Tube& t);
+    void gains(Tube& t);
+    void shelves(bool reset);
+    float shape(Tube& t, float x, float* st, int ch);
+    void tube3(float& a, float& b);
+    static float lookup(float v);
+    AirRandom* rng;
+    float p[values] {0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0.5f, 0, 1, 1, 0, 1, 0, 0, 0, 0.5f, 0, 1, 1, 0, 1, 1, 0, 0, 0.5f, 0, 1, 1, 0.5f, 0.5f, 0.5f, 1, 0.5f, 0.27f, 1, 0.5f, 0.27f, 1, 0.5f, 0.27f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.708f, 0, 0.7f, 0, 0, 0, 1};
+    float rate = 44100, inv = 1.0f / 44100, glide = 0;
+    Tube tube[3];
+    int model = 0, model_to = 0, timer = 1, vary_timer = 1, period = 1, state = 0, wait = 0;
+    float c78 = 0, c7c = 0, step4 = 0, dc_coef = 0, post_coef = 0, c90 = 0, leak = 0, dc[8] {}, out_gain = 0, mix = 1;
+    float st[6][4] {};
+    AirBiquad hp_split[2], lp_split[2], pre_hi[2], pre_lo[2], post_hi[2], post_lo[2];
+    float split_wet_now = 0, split_wet = 0, hp_now = 30, hp_hz = 30, lp_now = 20000, lp_hz = 20000;
+    float addlp_coef = 0, addlp_gain = 0, smooth_to = 0, smooth = 0, sm[2] {}, lp_q = 0.7f;
+    float pre_hi_hz = 0, pre_hi_a = 1, pre_hi_q = 0, pre_lo_hz = 0, pre_lo_db = 0, pre_lo_q = 0;
+    float post_hi_hz = 0, post_hi_a = 1, post_hi_q = 0, post_lo_hz = 0, post_lo_db = 0, post_lo_q = 0;
+    float vary = 0, drive_to = 0, drive_tv = 0, vary_k = 1, drive_now = 0, drive = 0, offset = 1, link = 0;
+    bool sine_stereo = false, oversample = true, os_model = true, os = false;
+    float diff_coef = 0, master_link = 0, addlp[2] {};
+    float fade_step = 0, fade_rate = 0, fade = 0;
+    bool hi_dirty = false, lo_dirty = false, tube_dirty = false, soft_dirty = false;
+};
+
 } // namespace melodee::stock

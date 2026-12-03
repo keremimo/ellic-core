@@ -739,4 +739,559 @@ void VinylNoise::process(const float* in_l, const float* in_r, float* out_l, flo
     }
 }
 
+// ProfiledDistortion (Air::H3M::ProfiledDistortion: ctor 0x411ddb0, prepare 0x4120a30, setParameter 0x4120f30, process
+// 0x411eb40, the tube shaper 0x411df60, tube 3 in stereo 0x411e6d0, a tube's gain 0x411e880, tube 3's shelves
+// 0x411ea30; models at 0x66a8550, 53 values each for parameters 8-60).
+
+namespace {
+
+const float dist_models[5][53] {
+    {1, 0.100000001f, 0.245000005f, 0.74849999f, 0, 1, 1, 1, 0, 1, 0.0500000007f, 0.225001007f, 0.25f, 0, 1, 1, 1, 0, 1, 0.400000006f, 0.245000005f, 0.5f, 0.764998972f, 0.939999998f, 0.88499999f, 0.135499999f, 0.312000006f, 0.303499997f, 0.467999995f, 0.374000013f, 0.502000988f, 0.135001004f, 0.68700403f, 0.29550001f, 0.470499009f, 0.62549597f, 0.504999995f, 0.5f, 0, 0, 0.204999998f, 0, 0, 0, 0, 0, 0, 0.708000004f, 0.245000005f, 0.699999988f, 0, 0, 0.100000001f},
+    {1, 0.115000002f, 1, 0.5f, 0, 1, 1, 1, 0, 0, 0, 1, 0.5f, 0, 1, 1, 1, 0, 1, 1, 0.709999979f, 0.5f, 0, 0.86500001f, 0.612001002f, 0.490500003f, 0.5f, 0.303499997f, 0.524500012f, 0.541999996f, 0.501498997f, 0.31099999f, 0.5f, 0.29550001f, 0.564997971f, 0.458999991f, 0.504999995f, 1, 0.75f, 0, 0.189999998f, 1, 0, 0, 0, 0, 0, 0.708000004f, 0.689999998f, 0.699999988f, 0, 0, 0.100000001f},
+    {0, 0.74000001f, 0.245000005f, 0.74849999f, 0, 1, 1, 1, 0, 0, 0, 0.600000024f, 0.5f, 0, 0.420001f, 1, 1, 0, 1, 0.970000029f, 0.5f, 0.5f, 0, 0.88499999f, 0.796499014f, 0.419499993f, 0.437000006f, 0.194999993f, 0.400000006f, 0.62549901f, 0.502000988f, 0.421499997f, 0.583999991f, 0.195001006f, 0.370000005f, 0.354499996f, 0.504999995f, 0.5f, 0.5f, 0, 0.200000003f, 0, 0, 0, 0, 0, 0, 0.708000004f, 0.245000005f, 0.699999988f, 0.0344999991f, 0.499998987f, 0.100000001f},
+    {0, 0, 0, 0.5f, 0, 1, 1, 1, 0, 0, 0, 0, 0.5f, 0, 1, 1, 1, 0, 1, 0.795000017f, 0, 0.5f, 0, 1, 1, 0, 0.5f, 0.370000005f, 0, 0.5f, 0.5f, 0.2315f, 0.5f, 0.354999989f, 0.232500002f, 0.583333015f, 0.326999992f, 0, 0.625f, 1, 0.204000995f, 1, 0, 0, 0, 0, 0, 0.708000004f, 0, 0.699999988f, 0, 0, 0.0404998995f},
+    {0, 0, 0, 0.5f, 0, 1, 1, 1, 0, 0, 0, 0, 0.5f, 0, 1, 1, 1, 0, 1, 0.300000012f, 0, 0.5f, 0.197500005f, 1, 0.500500023f, 0.524999976f, 0.5f, 0.5f, 0.695002019f, 0.5f, 0.5f, 0.232001007f, 0.583499014f, 0.249500006f, 0.644500017f, 0.5f, 0.601999998f, 0.500001013f, 0.125f, 1, 0.200000003f, 0, 0, 0, 0, 0, 0, 0.708000004f, 0, 0.699999988f, 0, 0, 0.100000001f}
+};
+const float* dist_model(int n) {
+    switch (n) {
+    case 2: return dist_models[1];
+    case 3: return dist_models[2];
+    case 5: return dist_models[3];
+    case 7: return dist_models[4];
+    default: return dist_models[0];
+    }
+}
+float exp_map(float v, float lo, uint32_t k) { return cr_exp(v * bits(k)) * lo; }
+float lin_map(float v, float lo, float hi) { return std::fma(hi - lo, v, lo); }
+float vol_comp(float v) {
+    const float m = 1.0f - v;
+    return std::fma(m * 100.0f, m * m, 1.0f);
+}
+void design_pair(AirBiquad* f, bool reset) {
+    if (reset) f[0].clear();
+    const float w1 = f[1].w1, w2 = f[1].w2;
+    f[1] = f[0];
+    f[1].w1 = reset ? 0.0f : w1;
+    f[1].w2 = reset ? 0.0f : w2;
+}
+void run_pair(AirBiquad* f, float& l, float& r) {
+    l = f[0].run(l);
+    r = f[1].run(r);
+}
+
+} // namespace
+
+float ProfiledDistortion::lookup(float v) {
+    const auto& t = DoubleVibrato::wave();
+    const float x = std::fma(v, 0.25f, 0.5f) * 10000.0f;
+    const int i = static_cast<int>(x);
+    const float tr = std::trunc(x);
+    const float w0 = (1.0f - x) + tr;
+    return std::fma(x - tr, t[std::size_t((i + 1) % 10000)], w0 * t[std::size_t(i % 10000)]);
+}
+
+void ProfiledDistortion::soft_coefs(Tube& t) {
+    if (t.soft_off || !(t.soft2 > 0.0f)) {
+        t.soft2 = 0;
+        t.lim = 1;
+        return;
+    }
+    const float s = t.soft2, r = 1.0f / s;
+    t.lim = std::fma(s, 2.0f, 1.0f);
+    t.k1 = r * -0.25f;
+    t.k2 = (r + 1.0f) * 0.5f;
+    t.k3 = ((2.0f - s) - r) * 0.25f;
+}
+
+void ProfiledDistortion::gains(Tube& t) {
+    float e = 1.0f;
+    const bool t1 = tube[0].on, t2 = tube[1].on, t3 = tube[2].on;
+    if (t1) e = t2 ? (t3 ? bits(0x3eaaaaabu) : 0.5f) : (t3 ? 0.5f : 1.0f);
+    else if (t2) e = t3 ? 0.5f : 1.0f;
+    const float g = cr_pow(drive_now, e) * t.drive;
+    if (t.mode == 7) {
+        t.g_to[0] = t.g_to[1] = std::fma(g, 50.0f, 1.0f);
+    } else {
+        const float g2 = g * g, h = g * bits(0x3f866666u);
+        t.g_to[0] = std::fma(g * 1200.0f, g2, 1.0f);
+        t.g_to[1] = std::fma(h * 1200.0f, h * h, 1.0f);
+    }
+    float o = 1.0f / t.g_to[0];
+    if (t.thresh > o) o = t.thresh * cr_pow(o / t.thresh, 1.0f / t.volcomp);
+    t.out_to = t.vol * o;
+}
+
+void ProfiledDistortion::shelves(bool reset) {
+    lo_dirty = false;
+    const float a1 = cr_exp(((link * pre_lo_db) * bits(0x3d4ccccdu)) * bits(0x40135d8eu));
+    const float a2 = cr_exp(((link * post_lo_db) * bits(0x3d4ccccdu)) * bits(0x40135d8eu));
+    pre_lo[0].shelf_low(pre_lo_hz, a1, pre_lo_q, 1.0f, rate);
+    design_pair(pre_lo, reset);
+    post_lo[0].shelf_low(post_lo_hz, a2, post_lo_q, 1.0f, rate);
+    design_pair(post_lo, reset);
+}
+
+void ProfiledDistortion::load_model() {
+    const float* m = dist_model(model);
+    for (unsigned i = 0; i < 53; ++i) set(8 + i, m[i]);
+}
+
+void ProfiledDistortion::prepare(float r, unsigned block) {
+    if (r > 0) {
+        rate = r;
+        inv = 1.0f / r;
+        glide = glide_of(inv, block);
+    }
+    for (unsigned n = 0; n < count; ++n) set(n, p[n]);
+    for (Tube& t : tube) {
+        t.b44 = 1;
+        t.b48 = 0;
+    }
+    model = model_to;
+    load_model();
+    os_model = !(model == 4 || model == 5 || model == 8);
+    fade_rate = 5.0f / rate;
+    fade_step = fade_rate * 4.0f;
+    state = 4;
+    wait = 0;
+    fade = 0;
+    sm[0] = sm[1] = 0;
+    hi_dirty = false;
+    lo_dirty = true;
+    pre_hi[0].shelf_high(pre_hi_hz, pre_hi_a, pre_hi_q, 1.0f, rate);
+    design_pair(pre_hi, true);
+    post_hi[0].shelf_high(post_hi_hz, post_hi_a, post_hi_q, 1.0f, rate);
+    design_pair(post_hi, true);
+    for (float& d : dc) d = 0;
+    shelves(true);
+    for (Tube& t : tube) {
+        t.lp[0].low_pass(t.lp_hz, lp_q, 1.0f, rate);
+        design_pair(t.lp, true);
+    }
+    hp_now = hp_hz;
+    lp_now = lp_hz;
+    smooth = smooth_to;
+    hp_split[0].high_pass(hp_now, 0.5f, 1.0f, rate);
+    design_pair(hp_split, true);
+    lp_split[0].low_pass(lp_hz, 0.5f, 1.0f, rate);
+    design_pair(lp_split, true);
+    split_wet_now = split_wet;
+    for (auto& s : st) s[0] = s[1] = s[2] = s[3] = 0;
+    drive_now = drive = 0;
+    drive_tv = drive_to;
+    vary_k = 1;
+    for (Tube& t : tube) soft_coefs(t);
+    for (Tube& t : tube) gains(t);
+    for (Tube& t : tube) {
+        t.g[0] = t.g_to[0];
+        t.g[1] = t.g_to[1];
+        t.out = t.out_to;
+        t.gliding = false;
+    }
+    tube[0].mode = tube[1].mode = 0;
+    addlp[0] = addlp[1] = 0;
+    timer = vary_timer = 1;
+    const float t = rate * bits(0x3a3f5d79u);
+    period = static_cast<int>(t);
+    const float w = std::trunc(t) / rate;
+    c78 = pole(w);
+    c7c = pole(inv * 5.0f);
+    step4 = inv * 4.0f;
+    lo_dirty = true;
+    tube_dirty = true;
+    soft_dirty = false;
+}
+
+void ProfiledDistortion::set(unsigned n, float v) {
+    if (n >= values) return;
+    p[n] = v;
+    if (n >= 8 && n <= 50) {
+        const unsigned k = n < 17 ? 0 : n < 26 ? 1 : 2;
+        Tube& t = tube[k];
+        switch (k == 2 ? n - 26 : n - 8 - 9 * k) {
+        case 0: t.on = v > 0.5f; return;
+        case 1: t.drive = v; tube_dirty = true; return;
+        case 2:
+            t.soft = v;
+            soft_dirty = true;
+            t.soft2 = v * v;
+            t.soft_off = v < bits(0x3c23d70au);
+            return;
+        case 3: t.bias = (v - 0.5f) + (v - 0.5f); return;
+        case 4: t.volcomp = vol_comp(v); tube_dirty = true; return;
+        case 5:
+            t.lp_hz = exp_map(v, 20.0f, 0x40dd0c55u);
+            t.lp[0].low_pass(t.lp_hz, lp_q, 1.0f, rate);
+            design_pair(t.lp, false);
+            t.lp_on = v < 1.0f;
+            return;
+        case 6: t.vol = v * v; tube_dirty = true; return;
+        case 7:
+            if (k < 2) t.thresh = cr_exp(lin_map(v, -24.0f, 0.0f) * bits(0x3debc8e3u)), tube_dirty = true;
+            else pre_lo_hz = exp_map(v, 100.0f, 0x403fba14u), lo_dirty = true; // 33
+            return;
+        default: break;
+        }
+    }
+    switch (n) {
+    case 0: drive_to = v * offset; break;
+    case 1: vary = v * bits(0x3f19999au); break;
+    case 2: model_to = std::min(static_cast<int>(static_cast<double>(9.0f * v) + 0.5), 9); break;
+    case 3: mix = v; break;
+    case 4:
+        hp_hz = std::fmax(exp_map(v, 5.0f, 0x4104b46du), 30.0f);
+        split_wet = v < bits(0x3d4ccccdu) ? std::fma(-v, 20.0f, 1.0f) : 0.0f;
+        break;
+    case 5: lp_hz = exp_map(v, 5.0f, 0x4104b46du); break;
+    case 6: smooth_to = pole(inv * exp_map(v, 1000.0f, 0x403fba14u)); break;
+    case 7:
+        offset = v;
+        set(0, p[0]);
+        break;
+    case 34: pre_lo_db = lin_map(v, -24.0f, 24.0f); lo_dirty = true; break;
+    case 35: pre_lo_q = lin_map(v, 0.0f, 1.0f); lo_dirty = true; break;
+    case 36: pre_hi_hz = exp_map(v, 500.0f, 0x403fba14u); hi_dirty = true; break;
+    case 37: pre_hi_a = cr_exp(lin_map(v, -24.0f, 24.0f) * bits(0x3debc8e3u)); hi_dirty = true; break;
+    case 38: pre_hi_q = lin_map(v, 0.0f, 1.0f); hi_dirty = true; break;
+    case 39:
+        post_lo_hz = exp_map(v, 100.0f, 0x403fba14u);
+        lo_dirty = true;
+        post_coef = pole(inv * exp_map(v, 100.0f, 0x403fba14u));
+        break;
+    case 40: post_lo_db = lin_map(v, -24.0f, 24.0f); lo_dirty = true; break;
+    case 41: post_lo_q = lin_map(v, 0.0f, 1.0f); lo_dirty = true; break;
+    case 42: post_hi_hz = exp_map(v, 500.0f, 0x403fba14u); hi_dirty = true; break;
+    case 43: post_hi_a = cr_exp(lin_map(v, -24.0f, 24.0f) * bits(0x3debc8e3u)); hi_dirty = true; break;
+    case 44: post_hi_q = lin_map(v, 0.0f, 1.0f); hi_dirty = true; break;
+    case 45: tube[2].thresh = cr_exp(lin_map(v, -24.0f, 0.0f) * bits(0x3debc8e3u)); tube_dirty = true; break;
+    case 46: tube[2].mode = std::min(static_cast<int>(static_cast<double>(8.0f * v) + 0.5), 8); break;
+    case 47: sine_stereo = v > 0.5f; tube_dirty = true; break;
+    case 48: master_link = v; break;
+    case 49: diff_coef = pole(inv * lin_map(v, 10.0f, 200.0f)); break;
+    case 55: out_gain = (v * v) + (v * v); break;
+    case 56: dc_coef = pole(inv * exp_map(v, 5.0f, 0x403fba14u)); break;
+    case 57:
+        lp_q = lin_map(v, 0.0f, 1.0f);
+        for (Tube& t : tube) {
+            t.lp[0].low_pass(t.lp_hz, lp_q, 1.0f, rate);
+            design_pair(t.lp, false);
+        }
+        break;
+    case 58: addlp_coef = pole(inv * lin_map(v, 10.0f, 300.0f)); break;
+    case 59: addlp_gain = (v * v) + (v * v); break;
+    case 60: leak = 1.0f - pole(inv * lin_map(v, 1.0f, 100.0f)); break;
+    case 61: oversample = v > 0.5f; break;
+    default: break;
+    }
+}
+
+float ProfiledDistortion::shape(Tube& t, float x, float* s, int ch) {
+    auto blend = [&](float out) {
+        if (drive > bits(0x3e4ccccdu)) return out;
+        const float k = drive * 5.0f;
+        return std::fma(out, k, (1.0f - k) * x);
+    };
+    const float sign = x >= 0.0f ? 1.0f : -1.0f;
+    switch (t.mode) {
+    case 1:
+    case 2: {
+        const float g = (ch && sine_stereo) ? t.g[1] : t.g[0];
+        float dry = 0, wet = 1;
+        if (!(g > 2.0f)) {
+            dry = (2.0f - g) * x;
+            wet = g - 1.0f;
+        }
+        const float a = std::fabs(g * x);
+        float v;
+        if (t.mode == 1) {
+            v = lookup(a);
+        } else {
+            const float f = std::fmod(a + a, 1.0f);
+            v = f > 0.5f ? std::fma(0.5f - f, 2.0f, 1.0f) : f + f;
+        }
+        return std::fma(v * sign, wet * t.out, dry);
+    }
+    case 3: {
+        const float d = t.drive * drive;
+        const float a = std::fabs(x);
+        float y = std::fma(std::fma(x * x, 4.0f, -a), std::fma(-t.soft, t.soft, 1.0f), a);
+        y = std::fmin(std::fmax(y, -1.0f), 1.0f);
+        return std::fma(1.0f - d, x, (d * t.vol) * y);
+    }
+    case 4: {
+        const float a = (s[0] + x) * leak;
+        s[0] = a;
+        const float sg = a >= 0.0f ? 1.0f : -1.0f;
+        const float d = t.drive * drive;
+        float q = (1.0f - d) * (1.0f - d);
+        q = std::fma(-q, q, 1.0f);
+        q = std::fma(-q, 198.0f, 200.0f);
+        const float r = std::fabs(a) / q;
+        float v = 1.0f;
+        if (!(r > 1.0f)) {
+            const float v1 = lookup(r);
+            const auto& w = DoubleVibrato::wave();
+            const float xx = std::fma(v1, 0.25f, 0.5f) * 10000.0f;
+            const int i = static_cast<int>(xx);
+            const float tr = std::trunc(xx);
+            const float v2 = std::fma(xx - tr, w[std::size_t((i + 1) % 10000)], ((tr + 1.0f) - xx) * w[std::size_t(i % 10000)]);
+            v = std::fma(1.0f - t.soft, v1, t.soft * v2);
+        }
+        const float y = (sg * q) * v;
+        const float dy = y - s[1];
+        s[1] = y;
+        const float k = d > 0.5f ? std::fma(d - 0.5f, 2.0f, 1.0f) : 1.0f;
+        return blend(k * (dy * t.vol));
+    }
+    case 5: {
+        const float lp = std::fma(diff_coef, x - s[3], s[3]);
+        s[3] = lp;
+        const float hp = x - lp;
+        const float diff = hp - s[0];
+        s[0] = hp;
+        const float sg = diff >= 0.0f ? 1.0f : -1.0f;
+        float q = std::fma(std::fma(-t.drive, drive, 1.0f), std::fma(t.drive, drive, -1.0f), 1.0f);
+        q = std::fma(-q, bits(0x3f7fbe77u), 1.0f);
+        const float r = std::fabs(diff) / q;
+        float v = 1.0f;
+        if (!(r > 1.0f)) v = std::fma(t.soft, r, (1.0f - t.soft) * lookup(r));
+        const float integ = std::fma(v, sg * q, s[1]);
+        const float lo = std::fma(diff_coef, integ - s[2], s[2]);
+        s[2] = lo;
+        s[1] = leak * integ;
+        return ((lp + integ) - lo) * t.vol;
+    }
+    case 6: {
+        float k = drive * t.drive;
+        k = k * k;
+        const float g = std::fma(k, bits(0x4079999au), bits(0x3dcccccdu));
+        const float h = (x * 0.5f) * g;
+        float v = 1.0f;
+        if (!(h > 0.5f)) {
+            v = h + 0.5f;
+            if (!(h < -0.5f)) v = lookup(v);
+        }
+        return blend((((t.vol + t.vol) * v) / g) - 1.0f);
+    }
+    case 7: {
+        const float a = std::fabs(x * t.g[0]);
+        const float f = std::fmod(a + 1.0f, (ch && sine_stereo && a > 1.0f) ? bits(0x3ff9999au) : 2.0f);
+        return blend((sign * t.out) * (f - 1.0f));
+    }
+    default: {
+        const float u = (x + t.b48) * t.b44;
+        const float sg = u >= 0.0f ? 1.0f : -1.0f;
+        const float a = std::fabs(u * t.g[0]) * t.lim;
+        float y;
+        if (t.soft2 + 1.0f < a) y = sg;
+        else if (1.0f - t.soft2 >= a || t.soft_off) y = sg * a;
+        else y = sg * std::fma(std::fma(t.k1, a, t.k2), a, t.k3);
+        return blend(y * t.out);
+    }
+    }
+}
+
+void ProfiledDistortion::tube3(float& a, float& b) {
+    Tube& t = tube[2];
+    if (os) {
+        const float a1 = shape(t, (a + 0.0f) * 0.5f, st[2], 0);
+        a = (a1 + shape(t, a, st[2], 0)) * 0.5f;
+        const float b1 = shape(t, (b + 0.0f) * 0.5f, st[5], 1);
+        b = (b1 + shape(t, b, st[5], 1)) * 0.5f;
+    } else {
+        a = shape(t, a, st[2], 0);
+        b = shape(t, b, st[5], 1);
+    }
+}
+
+void ProfiledDistortion::process(const float* in_l, const float* in_r, float* out_l, float* out_r, unsigned frames) {
+    const float thr = eps;
+    const float k3c = drive_now > 0.5f ? 1.0f : drive_now + drive_now;
+    const float ratio = drive_now <= master_link ? drive_now / master_link : 1.0f;
+    if (wait != 0 && --wait == 0) {
+        load_model();
+        timer = 1;
+        lo_dirty = true;
+        state = 3;
+        os_model = !(model == 4 || model == 5 || model == 8);
+    }
+    if (hi_dirty) {
+        hi_dirty = false;
+        pre_hi[0].shelf_high(pre_hi_hz, pre_hi_a, pre_hi_q, 1.0f, rate);
+        design_pair(pre_hi, false);
+        post_hi[0].shelf_high(post_hi_hz, post_hi_a, post_hi_q, 1.0f, rate);
+        design_pair(post_hi, false);
+    }
+    if (soft_dirty) {
+        for (Tube& t : tube) soft_coefs(t);
+        soft_dirty = false;
+    }
+    if (model != model_to && state == 0) {
+        model = model_to;
+        state = 1;
+        fade_step = -fade_rate;
+        fade = 1.0f;
+    } else if (state == 3) {
+        state = 4;
+        fade = 0;
+        fade_step = fade_rate;
+    }
+    os = oversample && os_model;
+    float d_drive = (drive_to - drive) * step4;
+    if (std::fabs(d_drive) < thr * bits(0x3c23d70au)) {
+        d_drive = 0;
+        drive = drive_to;
+    }
+    float d_wet = (split_wet - split_wet_now) * glide;
+    if (std::fabs(d_wet) < thr) {
+        d_wet = 0;
+        split_wet_now = split_wet;
+    }
+    float d_smooth = (smooth_to - smooth) * glide;
+    if (std::fabs(d_smooth) < thr * bits(0x3c23d70au)) {
+        d_smooth = 0;
+        smooth = smooth_to;
+    }
+    for (unsigned n = 0; n < frames; ++n) {
+        split_wet_now = d_wet + split_wet_now;
+        smooth = d_smooth + smooth;
+        drive = drive + d_drive;
+        if (state == 2) {
+            for (; n < frames; ++n) {
+                out_l[n] = in_l[n];
+                out_r[n] = in_r[n];
+            }
+            return;
+        }
+        fade = fade + fade_step;
+        if (state == 1) {
+            if (!(fade > 0.0f)) {
+                state = 2;
+                wait = 3;
+                fade_step = 0;
+                fade = 0;
+            }
+        } else if (state == 4 && fade >= 1.0f) {
+            state = 0;
+            fade_step = 0;
+            fade = 1.0f;
+        }
+        if (--timer == 0) {
+            timer = period;
+            bool update = true;
+            if (drive_tv != drive_now) {
+                const float diff = std::fabs(drive_tv - drive_now);
+                const float step = thr > diff ? 0.0f : drive_tv - drive_now;
+                const float from = thr > diff ? drive_tv : drive_now;
+                drive_now = std::fma(c78, step, from);
+                link = ratio;
+                shelves(false);
+                tube_dirty = true;
+            } else if (lo_dirty) {
+                drive_now = std::fma(c78, 0.0f, drive_now);
+                link = ratio;
+                shelves(false);
+                tube_dirty = true;
+            } else if (!tube_dirty) {
+                update = false;
+            }
+            if (update) {
+                const float d4 = (drive_now * drive_now) * (drive_now * drive_now);
+                c90 = pole(inv * std::fma(d4, 11500.0f, 500.0f));
+                tube_dirty = false;
+                for (Tube& t : tube) gains(t);
+            }
+            if (hp_hz != hp_now) {
+                const float diff = std::fabs(hp_hz - hp_now);
+                const float step = thr <= diff ? hp_hz - hp_now : 0.0f;
+                hp_now = std::fma(c78, step, thr > diff ? hp_hz : hp_now);
+                hp_split[0].high_pass(hp_now, 0.5f, 1.0f, rate);
+                design_pair(hp_split, false);
+            }
+            if (lp_hz != lp_now) {
+                const float diff = std::fabs(lp_hz - lp_now);
+                const float step = thr <= diff ? lp_hz - lp_now : 0.0f;
+                lp_now = std::fma(c78, step, thr > diff ? lp_hz : lp_now);
+                lp_split[0].low_pass(lp_now, 0.5f, 1.0f, rate);
+                design_pair(lp_split, false);
+            }
+            for (Tube& t : tube) {
+                t.gliding = false;
+                if (thr <= std::fabs(t.g[0] - t.g_to[0])) t.gliding = true;
+                else t.g[0] = t.g_to[0];
+                if (thr <= std::fabs(t.g[1] - t.g_to[1])) t.gliding = true;
+                else t.g[1] = t.g_to[1];
+                if (thr <= std::fabs(t.out - t.out_to)) t.gliding = true;
+                else t.out = t.out_to;
+            }
+        }
+        if (--vary_timer == 0) {
+            const float r = rng->unit();
+            vary_k = std::fma(-vary, r, 1.0f);
+            const float r2 = rng->unit();
+            vary_timer = static_cast<int>(std::fma(r2, bits(0x3f4ccccdu), bits(0x3ecccccdu)) * rate);
+        }
+        drive_tv = drive_to * vary_k;
+        for (Tube& t : tube) {
+            if (!t.gliding) continue;
+            t.g[0] = std::fma(t.g_to[0] - t.g[0], c7c, t.g[0]);
+            t.g[1] = std::fma(t.g_to[1] - t.g[1], c7c, t.g[1]);
+            t.out = std::fma(t.out_to - t.out, c7c, t.out);
+        }
+        const float x = in_l[n], y = in_r[n];
+        addlp[0] = std::fma(x - addlp[0], addlp_coef, addlp[0]);
+        addlp[1] = std::fma(y - addlp[1], addlp_coef, addlp[1]);
+        float l = x, r = y;
+        run_pair(hp_split, l, r);
+        const float w = split_wet_now;
+        l = std::fma(w, x, (1.0f - w) * l);
+        r = std::fma(w, y, (1.0f - w) * r);
+        run_pair(lp_split, l, r);
+        const float pre_l = l, pre_r = r;
+        for (int k = 0; k < 2; ++k) {
+            Tube& t = tube[k];
+            if (!t.on) continue;
+            const float a = shape(t, l, st[k], 0);
+            const float b = shape(t, r, st[3 + k], 1);
+            dc[2 * k] = std::fma(dc_coef, a - dc[2 * k], dc[2 * k]);
+            dc[2 * k + 1] = std::fma(dc_coef, b - dc[2 * k + 1], dc[2 * k + 1]);
+            l = a - dc[2 * k];
+            r = b - dc[2 * k + 1];
+            if (t.lp_on) run_pair(t.lp, l, r);
+        }
+        if (tube[2].on) {
+            Tube& t = tube[2];
+            run_pair(pre_lo, l, r);
+            run_pair(pre_hi, l, r);
+            const float dry = l;
+            tube3(l, r);
+            dc[4] = std::fma(dc_coef, l - dc[4], dc[4]);
+            dc[5] = std::fma(dc_coef, r - dc[5], dc[5]);
+            l = l - dc[4];
+            r = r - dc[5];
+            run_pair(post_hi, l, r);
+            run_pair(post_lo, l, r);
+            if (t.lp_on) run_pair(t.lp, l, r);
+            if (t.mode == 5) {
+                const float k = (1.0f - k3c) * dry;
+                l = std::fma(l, k3c, k);
+                r = std::fma(r, k3c, k);
+            }
+        }
+        sm[0] = std::fma(smooth, l - sm[0], sm[0]);
+        sm[1] = std::fma(smooth, r - sm[1], sm[1]);
+        const float wl = std::fma(sm[0], out_gain, addlp_gain * addlp[0]);
+        const float wr = std::fma(sm[1], out_gain, addlp_gain * addlp[1]);
+        float wet = 1.0f, dry_l = 0.0f, dry_r = 0.0f;
+        if (!(drive > bits(0x3dcccccdu))) {
+            wet = drive * 10.0f;
+            dry_l = x * (1.0f - wet);
+            dry_r = y * (1.0f - wet);
+        }
+        const float m = fade * mix;
+        out_l[n] = std::fma(std::fma(m, wl - pre_r, x), wet, dry_l);
+        out_r[n] = std::fma(std::fma(m, wr - pre_l, y), wet, dry_r);
+    }
+}
+
 } // namespace melodee::stock
