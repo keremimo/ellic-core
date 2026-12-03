@@ -190,4 +190,47 @@ private:
     bool hi_dirty = false, lo_dirty = false, tube_dirty = false, soft_dirty = false;
 };
 
+// Air::H3M::FlavourMKII: the vibrato (DoubleVibrato), ProfiledDistortion, a digital distortion, VinylNoise, VolumeMods
+// and ProfiledEQ in a row, each switched with a 20 ms crossfade, then a gain, a high pass, a low pass and a width.
+// Parameters 0..1: VibOn, DistOn, DigitalOn, NoiseOn, VolOn, EQOn, GlobalDepth, GlobalGain, GlobalHP, GlobalLP,
+// GlobalWidth, then 11-20 the vibrato's 0-9, 21-27 the distortion's 0-6, 28-38 the digital distortion's (kept, not
+// made: no stock preset turns it on), 39-51 VinylNoise's, 52-60 VolumeMods', 61-63 ProfiledEQ's. One generator for
+// all the parts, as the stock app's one a thread.
+class FlavourMKII {
+public:
+    static constexpr unsigned count = 64;
+    FlavourMKII();
+    // The rate and the host's block (the most frames a call; the per-call glides' step). Allocates.
+    void prepare(float rate, unsigned block);
+    void set(unsigned n, float v);
+    float value(unsigned n) const { return n < count ? p[n] : 0.0f; }
+    // In place.
+    void process(float* left, float* right, unsigned frames);
+    AirRandom& random() { return rng; }
+
+private:
+    struct Slot {
+        bool on = false, now = false;
+        float fade = 0, step = 0, speed = 0;
+    };
+    void reset(unsigned slot);
+    void run(unsigned slot, const float* in_l, const float* in_r, float* out_l, float* out_r, unsigned frames);
+    AirRandom rng;
+    DoubleVibrato vib;
+    ProfiledDistortion dist;
+    VinylNoise noise;
+    VolumeMods vol;
+    ProfiledEQ eq;
+    float p[count] {};
+    Slot slot[6];
+    float rate = 44100, glide = 0;
+    unsigned block = 64;
+    std::vector<float> buf[2];
+    float gain_to = 1, gain = 1, width_to = 1, width = 1, lp_on_to = 0, lp_on = 0, hp_on_to = 0, hp_on = 0;
+    float hp_hz = 20, lp_hz_to = 20000, lp_hz = 20000, lp_glide = 0, ab = 0, ab_step = 0;
+    int lp_timer = 1, lp_period = 1;
+    AirBiquad hp_a[2], hp_b[2], lp[2];
+    float lp_to[5] {}, lp_coef = 0; // the low pass's target coefficients; lp[] hold the current ones
+};
+
 } // namespace melodee::stock

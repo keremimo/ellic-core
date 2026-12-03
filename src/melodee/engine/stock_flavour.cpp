@@ -1294,4 +1294,198 @@ void ProfiledDistortion::process(const float* in_l, const float* in_r, float* ou
     }
 }
 
+// FlavourMKII (Air::H3M::FlavourMKII: ctor 0x40ee4a0, prepare 0x40ee7e0, setParameter 0x40ed0e0, process 0x40ed6d0).
+
+FlavourMKII::FlavourMKII() : vib(&rng), dist(&rng), noise(&rng), vol(&rng), eq(&rng) {
+    const float own[11] {0, 0, 0, 0, 0, 0, 1, 0.707f, 0, 1, 0.5f};
+    for (unsigned n = 0; n < 11; ++n) p[n] = own[n];
+}
+
+void FlavourMKII::set(unsigned n, float v) {
+    if (n >= count) return;
+    p[n] = v;
+    if (n < 6) {
+        slot[n].on = v > 0.5f;
+    } else if (n == 6) {
+        noise.reduce(false);
+        const float d = cr_pow(v, bits(0x3f19999au));
+        vib.set(10, d);
+        noise.set(13, d);
+        dist.set(7, d);
+        vol.set(9, d);
+        eq.set(3, d);
+    } else if (n == 7) {
+        gain_to = (v * v) + (v * v);
+    } else if (n == 8) {
+        hp_hz = exp_map(v, 20.0f, 0x40b68563u);
+        hp_on_to = v < bits(0x3c23d70au) ? 0.0f : 1.0f;
+    } else if (n == 9) {
+        lp_hz_to = exp_map(v, 200.0f, 0x40935d8eu);
+        lp_on_to = v > bits(0x3f7d70a4u) ? 0.0f : 1.0f;
+    } else if (n == 10) {
+        width_to = v + v;
+    } else if (n <= 20) {
+        vib.set(n - 11, v);
+    } else if (n <= 27) {
+        if (n == 21) noise.reduce(false);
+        if (n == 23) noise.reduce(true);
+        dist.set(n - 21, v);
+    } else if (n <= 38) {
+        // the digital distortion's: kept
+    } else if (n <= 51) {
+        noise.set(n - 39, v);
+    } else if (n <= 60) {
+        vol.set(n - 52, v);
+    } else {
+        eq.set(n - 61, v);
+    }
+}
+
+void FlavourMKII::reset(unsigned s) {
+    switch (s) {
+    case 0: vib.prepare(rate, block); break;
+    case 1: dist.prepare(0, block); break;
+    case 3: noise.prepare(0, block); break;
+    case 4: vol.prepare(0, block); break;
+    case 5: eq.prepare(0, block); break;
+    default: break;
+    }
+}
+
+void FlavourMKII::run(unsigned s, const float* in_l, const float* in_r, float* out_l, float* out_r, unsigned n) {
+    switch (s) {
+    case 0:
+        if (out_l != in_l) std::memcpy(out_l, in_l, n * sizeof(float));
+        if (out_r != in_r) std::memcpy(out_r, in_r, n * sizeof(float));
+        vib.process(out_l, out_r, n, true);
+        break;
+    case 1: dist.process(in_l, in_r, out_l, out_r, n); break;
+    case 3: noise.process(in_l, in_r, out_l, out_r, n); break;
+    case 4: vol.process(in_l, in_r, out_l, out_r, n); break;
+    case 5: eq.process(in_l, in_r, out_l, out_r, n); break;
+    default:
+        if (out_l != in_l) std::memcpy(out_l, in_l, n * sizeof(float));
+        if (out_r != in_r) std::memcpy(out_r, in_r, n * sizeof(float));
+        break;
+    }
+}
+
+void FlavourMKII::prepare(float r, unsigned b) {
+    rate = r;
+    block = std::max(1u, b);
+    const float inv = 1.0f / r;
+    glide = glide_of(inv, block);
+    for (auto& v : buf) v.assign(block, 0.0f);
+    for (unsigned n = 0; n < 11; ++n) set(n, p[n]);
+    hp_a[0].high_pass(hp_hz, bits(0x3f333333u), 1.0f, rate);
+    design_pair(hp_a, true);
+    hp_b[0] = hp_a[0];
+    hp_b[1] = hp_a[1];
+    AirBiquad t;
+    t.low_pass(lp_hz_to, bits(0x3f333333u), 1.0f, rate);
+    lp_to[0] = t.b0, lp_to[1] = t.b1, lp_to[2] = t.b2, lp_to[3] = t.a1, lp_to[4] = t.a2;
+    lp[0] = lp[1] = t;
+    lp_coef = pole((1.0f / rate) * 10.0f);
+    ab = 0;
+    ab_step = 100.0f / rate;
+    hp_on = hp_on_to;
+    lp_on = lp_on_to;
+    lp_hz = lp_hz_to;
+    lp_period = lp_timer = static_cast<int>(rate * bits(0x3a378034u));
+    lp_glide = pole(bits(0x3b656041u));
+    for (unsigned s = 0; s < 6; ++s) {
+        slot[s].now = slot[s].on;
+        slot[s].speed = 50.0f / rate;
+        slot[s].fade = slot[s].on ? 1.0f : 0.0f;
+        slot[s].step = 0;
+        if (s == 0) vib.prepare(rate, block);
+        else if (s == 1) dist.prepare(rate, block);
+        else if (s == 3) noise.prepare(rate, block);
+        else if (s == 4) vol.prepare(rate, block);
+        else if (s == 5) eq.prepare(rate, block);
+    }
+    gain = gain_to;
+    width = width_to;
+}
+
+void FlavourMKII::process(float* l, float* r, unsigned frames) {
+    if (buf[0].size() < frames) return;
+    for (unsigned s = 0; s < 6; ++s) {
+        Slot& t = slot[s];
+        if (t.on != t.now) {
+            t.step = t.on ? t.speed : -t.speed;
+            run(s, l, r, buf[0].data(), buf[1].data(), frames);
+            for (unsigned n = 0; n < frames; ++n) {
+                const float v = t.fade + t.step;
+                if (v > 1.0f) {
+                    t.fade = 1;
+                    t.step = 0;
+                    t.on = t.now = true;
+                } else if (v >= 0.0f) {
+                    t.fade = v;
+                } else {
+                    t.fade = 0;
+                    t.step = 0;
+                    t.on = t.now = false;
+                    reset(s);
+                }
+                const float w = t.fade;
+                l[n] = std::fma(l[n], 1.0f - w, w * buf[0][n]);
+                r[n] = std::fma(r[n], 1.0f - w, w * buf[1][n]);
+            }
+        } else if (t.on) {
+            run(s, l, r, l, r, frames);
+        }
+    }
+    auto step_of = [&](float to, float& now) {
+        float d = (to - now) * glide;
+        if (std::fabs(d) < eps) {
+            d = 0;
+            now = to;
+        }
+        return d;
+    };
+    const float d_gain = step_of(gain_to, gain), d_width = step_of(width_to, width);
+    const float d_lp = step_of(lp_on_to, lp_on), d_hp = step_of(hp_on_to, hp_on);
+    for (unsigned n = 0; n < frames; ++n) {
+        if (--lp_timer == 0) {
+            lp_timer = lp_period;
+            if (lp_hz != lp_hz_to) {
+                const float v = std::fma(lp_glide, lp_hz_to - lp_hz, lp_hz);
+                lp_hz = std::fabs(v - lp_hz_to) >= bits(0x3c23d70au) ? v : lp_hz_to;
+                AirBiquad t;
+                t.low_pass(lp_hz, bits(0x3f333333u), 1.0f, rate);
+                lp_to[0] = t.b0, lp_to[1] = t.b1, lp_to[2] = t.b2, lp_to[3] = t.a1, lp_to[4] = t.a2;
+            }
+        }
+        ab += ab_step;
+        if (ab > 1.0f) {
+            hp_a[0] = hp_b[0];
+            hp_a[1] = hp_b[1];
+            hp_b[0].high_pass(hp_hz, bits(0x3f333333u), 1.0f, rate);
+            design_pair(hp_b, true);
+            ab = 0;
+        }
+        gain = d_gain + gain;
+        width = width + d_width;
+        lp_on = lp_on + d_lp;
+        hp_on = hp_on + d_hp;
+        const float lx = gain * l[n], rx = gain * r[n];
+        const float a_l = hp_a[0].run(lx), a_r = hp_a[1].run(rx);
+        const float b_l = hp_b[0].run(lx), b_r = hp_b[1].run(rx);
+        const float x_l = std::fma(ab, b_l, (1.0f - ab) * a_l), x_r = std::fma(ab, b_r, (1.0f - ab) * a_r);
+        const float l1 = std::fma(x_l, hp_on, (1.0f - hp_on) * lx), r1 = std::fma(x_r, hp_on, (1.0f - hp_on) * rx);
+        float* cur[5] {&lp[0].b0, &lp[0].b1, &lp[0].b2, &lp[0].a1, &lp[0].a2};
+        for (int k = 0; k < 4; ++k) *cur[k] = std::fma(lp_to[k] - *cur[k], lp_coef, *cur[k]);
+        lp[0].a2 = std::fma(lp_coef, lp_to[4] - lp[0].a2, lp[0].a2);
+        lp[1].b0 = lp[0].b0, lp[1].b1 = lp[0].b1, lp[1].b2 = lp[0].b2, lp[1].a1 = lp[0].a1, lp[1].a2 = lp[0].a2;
+        const float f_l = lp[0].run(l1), f_r = lp[1].run(r1);
+        const float lo = 1.0f - lp_on;
+        const float l2 = std::fma(lp_on, f_l, lo * l1), r2 = std::fma(lp_on, f_r, lo * r1);
+        const float side = (l2 - r2) * 0.5f, sum = l2 + r2;
+        l[n] = std::fma(sum, 0.5f, side * width);
+        r[n] = std::fma(sum, 0.5f, -(side * width));
+    }
+}
+
 } // namespace melodee::stock
