@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #pragma once
 #include "melodee/engine/stock_air.h"
+#include "melodee/engine/stock_flavour.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -171,6 +172,9 @@ private:
     VintageChorus chorus;
     DattorroReverb reverb;
     HalfSpeedPart half;
+    // Color: the stock app's AIR FlavourMKII (stock_flavour.h) with K1 Mode's preset (PadControlledFlavor).
+    FlavourMKII color;
+    int color_mode = -1;
     std::vector<float> wet[2]; // the reverb's or Half Speed's output, a 64-frame call at most
     bool buffers = true;
     float rate = 44100, bpm = 120, smooth = 0;

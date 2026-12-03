@@ -12464,7 +12464,7 @@ void stock_knob_fx_list() {
 void stock_pad_fx_effects() {
     using stock::PadFxBank;
     CHECK(PadFxBank::decoded(14) && PadFxBank::decoded(9) && PadFxBank::decoded(2) && PadFxBank::decoded(1) && PadFxBank::decoded(15) &&
-          PadFxBank::decoded(3) && PadFxBank::decoded(0) && !PadFxBank::decoded(10));
+          PadFxBank::decoded(3) && PadFxBank::decoded(0) && PadFxBank::decoded(10) && !PadFxBank::decoded(11));
     auto run = [](PadFxBank& bank, std::vector<float>& l, std::vector<float>& r) {
         for (size_t at = 0; at < l.size(); at += 100) bank.process(&l[at], &r[at], unsigned(std::min<size_t>(100, l.size() - at)));
     };

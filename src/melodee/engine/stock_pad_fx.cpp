@@ -54,7 +54,7 @@ PadFxBank::PadFxBank(bool buffers) : buffers(buffers) { set_values(defaults()); 
 bool PadFxBank::decoded(unsigned fx) {
     switch (fx) {
     case HalfSpeed: case Phaser: case Reverb: case Chorus: case Flanger: case Comb: case LpFilter: case HpFilter: case BpFilter: case RingMod: case LoFi: case BeatRepeat:
-    case RevStepper: case Delay:
+    case RevStepper: case Delay: case Color:
         return true;
     default: return false;
     }
@@ -91,6 +91,10 @@ void PadFxBank::prepare(float r) {
     chorus.prepare(rate);
     reverb.prepare(rate, buffers);
     half.prepare(rate, bpm, buffers);
+    if (buffers) {
+        color.random().state = 1;
+        color.prepare(rate, block);
+    }
     ph.clear();
     ph.gain = {ph.gain.target, ph.gain.target, 0};
     for (auto& w : wet) w.assign(buffers ? block : 0, 0.0f);
@@ -145,6 +149,10 @@ void PadFxBank::set_value(unsigned fx, unsigned n, float v) {
     if (fx == Reverb) reverb.set(n == 0 ? 0 : n == 1 ? 4 : 3, v); // Pre-Delay, Decay, Diffusion
     if (fx == HalfSpeed && n == 0) half.set(2, choice(v, 3) * 0.5f); // Speed: the part's Mode 0, 0.5, 1
     if (fx == HalfSpeed && n == 1) half.set(9, v);                   // Mix
+    if (fx == Color && n == 0 && choice(v, 6) != color_mode) {        // Mode: the preset's 64 values (0x29a9290)
+        color_mode = choice(v, 6);
+        color.load(unsigned(color_mode));
+    }
     tempo_lengths();
 }
 
@@ -193,7 +201,7 @@ void PadFxBank::process(float* l, float* r, unsigned frames) {
             if (!decoded(fx)) continue;
             auto& f = fxs[fx];
             // The AIR parts and the Phaser run in whole 64-frame calls in the stock app: a change waits for the next.
-            if (fx == Flanger || fx == Chorus || fx == Reverb || fx == Phaser || fx == HalfSpeed) {
+            if (fx == Flanger || fx == Chorus || fx == Reverb || fx == Phaser || fx == HalfSpeed || fx == Color) {
                 if (start) f.live = f.on || f.mix.cur > 0;
                 if (f.live) run_air(fx, l, r, n, start);
                 continue;
@@ -251,6 +259,19 @@ void PadFxBank::run_air(unsigned fx, float* l, float* r, unsigned n, bool start)
             glide(f.mix.cur, f.mix.target, f.mix.step);
             l[i] = fma(wet[0][i] - l[i], f.mix.cur, l[i]);
             r[i] = fma(wet[1][i] - r[i], f.mix.cur, r[i]);
+        }
+        return;
+    }
+    if (fx == Color) { // the part's output mixed in by amount x mix, both gliding a frame (FINDINGS "Pad FX: the AIR parts")
+        std::copy(l, l + n, wet[0].begin());
+        std::copy(r, r + n, wet[1].begin());
+        color.process(wet[0].data(), wet[1].data(), n);
+        for (unsigned i = 0; i < n; ++i) {
+            glide(f.amount.cur, f.amount.target, f.amount.step);
+            glide(f.mix.cur, f.mix.target, f.mix.step);
+            const float g = f.mix.cur * f.amount.cur;
+            l[i] = fma(wet[0][i] - l[i], g, l[i]);
+            r[i] = fma(wet[1][i] - r[i], g, r[i]);
         }
         return;
     }
