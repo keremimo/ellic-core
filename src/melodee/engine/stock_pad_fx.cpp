@@ -54,7 +54,7 @@ PadFxBank::PadFxBank(bool buffers) : buffers(buffers) { set_values(defaults()); 
 bool PadFxBank::decoded(unsigned fx) {
     switch (fx) {
     case HalfSpeed: case Phaser: case Reverb: case Chorus: case Flanger: case Comb: case LpFilter: case HpFilter: case BpFilter: case RingMod: case LoFi: case BeatRepeat:
-    case RevStepper: case Delay: case Color:
+    case RevStepper: case Delay: case Color: case Granulator:
         return true;
     default: return false;
     }
@@ -94,6 +94,9 @@ void PadFxBank::prepare(float r) {
     if (buffers) {
         color.random().state = 1;
         color.prepare(rate, block);
+        gran.random().state = 1;
+        gran.prepare(rate);
+        for (unsigned n = 0; n < 3; ++n) set_value(Granulator, n, fxs[Granulator].value[n]); // at this rate
     }
     ph.clear();
     ph.gain = {ph.gain.target, ph.gain.target, 0};
@@ -149,6 +152,10 @@ void PadFxBank::set_value(unsigned fx, unsigned n, float v) {
     if (fx == Reverb) reverb.set(n == 0 ? 0 : n == 1 ? 4 : 3, v); // Pre-Delay, Decay, Diffusion
     if (fx == HalfSpeed && n == 0) half.set(2, choice(v, 3) * 0.5f); // Speed: the part's Mode 0, 0.5, 1
     if (fx == HalfSpeed && n == 1) half.set(9, v);                   // Mix
+    // Granulator: Density 1..300 a second, Feedback 0..100 %, Grain Length 10..200 ms (start + (end - start) v, fused)
+    if (fx == Granulator && n == 0) gran.set_density(fma(v, 299.0f, 1.0f));
+    if (fx == Granulator && n == 1) gran.set_feedback(fma(v, 100.0f, 0.0f));
+    if (fx == Granulator && n == 2) gran.set_length(fma(v, 190.0f, 10.0f));
     if (fx == Color && n == 0 && choice(v, 6) != color_mode) {        // Mode: the preset's 64 values (0x29a9290)
         color_mode = choice(v, 6);
         color.load(unsigned(color_mode));
@@ -175,11 +182,13 @@ void PadFxBank::set_amount(unsigned fx, float a) {
     f.on = on;
     float m = f.mix.target;
     f.mix = {m, on ? 1.0f : 0.0f, ((on ? 1.0f : 0.0f) - m) / float(frames10)};
+    if (!on && fx == Granulator && buffers) gran.stop();
     if (on) {
         switch (fx) {
         case LpFilter: case HpFilter: case BpFilter: f.jump = true; break;
         case RevStepper: f.state = 0; f.left = f.length; f.pos = 0; break;
         case Phaser: ph.clear(); break;
+        case Granulator: gran.start(); break;
         case BeatRepeat:
             f.end = f.at;
             f.start = (f.at - unsigned(f.length)) & f.mask;
@@ -204,6 +213,10 @@ void PadFxBank::process(float* l, float* r, unsigned frames) {
             if (fx == Flanger || fx == Chorus || fx == Reverb || fx == Phaser || fx == HalfSpeed || fx == Color) {
                 if (start) f.live = f.on || f.mix.cur > 0;
                 if (f.live) run_air(fx, l, r, n, start);
+                continue;
+            }
+            if (fx == Granulator) { // a call of its own for each piece of the 64-frame grid, while on or its mix falls
+                if (f.on || f.mix.cur > 0) granulator(f, l, r, n);
                 continue;
             }
             bool runs = f.on || (fx != RevStepper && fx != BeatRepeat && f.mix.cur > 0);
@@ -299,6 +312,17 @@ void PadFxBank::run_air(unsigned fx, float* l, float* r, unsigned n, bool start)
     }
     if (fx == Flanger) flanger.process(l, r, n, start);
     if (fx == Chorus) chorus.process(l, r, n, start);
+}
+
+// Granulator (PadControlledGranulator's process 0x29aa310): the amount and the mix glided by the call's frames (the mix
+// only to tell when it stops), the engine run with the amount's target as its mix.
+void PadFxBank::granulator(Fx& f, float* l, float* r, unsigned n) {
+    for (Ramp* g : {&f.amount, &f.mix}) {
+        if (g->cur == g->target) continue;
+        g->cur = fma(g->step, float(n), g->cur);
+        if (g->step >= 0 ? g->cur > g->target : g->cur < g->target) g->cur = g->target;
+    }
+    gran.process(l, r, n, f.amount.target);
 }
 
 // LoFi (PadControlledLoFi): Bitcrush 24 - 22 v bits and Decimator 1 + 31 v frames, both reached by the amount as

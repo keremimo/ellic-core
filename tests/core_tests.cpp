@@ -12464,7 +12464,7 @@ void stock_knob_fx_list() {
 void stock_pad_fx_effects() {
     using stock::PadFxBank;
     CHECK(PadFxBank::decoded(14) && PadFxBank::decoded(9) && PadFxBank::decoded(2) && PadFxBank::decoded(1) && PadFxBank::decoded(15) &&
-          PadFxBank::decoded(3) && PadFxBank::decoded(0) && PadFxBank::decoded(10) && !PadFxBank::decoded(11));
+          PadFxBank::decoded(3) && PadFxBank::decoded(0) && PadFxBank::decoded(10) && PadFxBank::decoded(11));
     auto run = [](PadFxBank& bank, std::vector<float>& l, std::vector<float>& r) {
         for (size_t at = 0; at < l.size(); at += 100) bank.process(&l[at], &r[at], unsigned(std::min<size_t>(100, l.size() - at)));
     };
@@ -12517,6 +12517,39 @@ void stock_pad_fx_effects() {
         run(bank, l, r);
         CHECK(l[0] == 0.0898620114f && r[0] == -2.22637995e-25f && l[1] == 0.185129017f && l[5] == 0.0441412441f &&
               l[100] == 0.00416152086f && r[3000] == 2.09731713e-25f);
+    }
+    { // Granulator (PadControlledGranulator's engine) at Density 150.5, Feedback 50 %, Grain Length 105 ms, the amount
+      // 100 / 127, Density 270.1 from the 300th call: the frames as the stock code gives them with its generator at 1
+      // (run on the Mac in 64-frame calls)
+        stock::PadGranulator g;
+        g.prepare(44100);
+        g.random().state = 1;
+        g.set_density(std::fma(0.5f, 299.0f, 1.0f)); g.set_feedback(50.0f); g.set_length(std::fma(0.5f, 190.0f, 10.0f));
+        g.start();
+        std::vector<float> l(44160), r(44160);
+        for (size_t i = 0; i < 44100; ++i) l[i] = float(int((i * 37) % 101) - 50) * 0.01f, r[i] = float(int((i * 53) % 97) - 48) * 0.01f;
+        for (size_t at = 0, call = 0; at < l.size(); at += 64, ++call) {
+            if (call == 300) g.set_density(std::fma(0.9f, 299.0f, 1.0f));
+            g.process(&l[at], &r[at], 64, 100.0f / 127.0f);
+        }
+        CHECK(l[0] == -0.106299222f && r[63] == -0.0148818893f && l[1000] == -0.0340157449f && r[5000] == 0.0956693068f &&
+              l[20000] == 0.140565753f && r[20000] == -0.116384551f && l[30000] == -0.152943566f && r[44099] == -0.296825647f);
+    }
+    { // Granulator through the bank in 100-frame blocks: the sound changed while held; let go, the sound as it is once
+      // the 10 ms mix has fallen
+        PadFxBank bank; bank.prepare(44100); bank.set_amount(11, 1);
+        std::vector<float> l(30000), r(30000), dry(30000);
+        for (size_t i = 0; i < l.size(); ++i) dry[i] = l[i] = r[i] = float(int((i * 37) % 101) - 50) * 0.01f;
+        run(bank, l, r);
+        double moved = 0;
+        for (size_t i = 10000; i < 30000; ++i) moved += std::fabs(double(l[i]) - dry[i]);
+        CHECK(moved > 100);
+        bank.set_amount(11, 0);
+        for (size_t i = 0; i < l.size(); ++i) l[i] = r[i] = dry[i];
+        run(bank, l, r);
+        bool same = true;
+        for (size_t i = 1000; i < 30000; ++i) same = same && l[i] == dry[i] && r[i] == dry[i];
+        CHECK(same && !bank.active(11));
     }
     { // Half Speed at its defaults (x2, Mix 100 %): an impulse on the left at frame 1000 comes back at half speed from
       // frame 1999, through the part's 20 Hz high pass and 20 kHz low pass, as the stock app's Air::H3M::HalfSpeed

@@ -3,6 +3,7 @@
 #pragma once
 #include "melodee/engine/stock_air.h"
 #include "melodee/engine/stock_flavour.h"
+#include "melodee/engine/stock_granulator.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +13,7 @@
 // 1/2 track), for sample-purist's Purist (its docs/PLAN.md, phase 7c; reference/session-1/FINDINGS.md "Pad FX"). Read
 // from the stock app's machine code (classes PadControlledLoFi, ...LfoFilter, ...RingModulator, ...CombFilter,
 // ...Delay, ...RevStepper, ...BeatRepeat, ...Phaser, and the AIR parts PadControlledH3Wrapper runs: Air::H3M::VintageFlanger,
-// ...VintageChorus, ...DattorroReverbSimplified, ...HalfSpeed)
+// ...VintageChorus, ...DattorroReverbSimplified, ...HalfSpeed; PadControlledGranulator's grain engine)
 // and null-tested against its takes. Melodee does not use it:
 // EngineHost::use_stock_pad_fx() switches it on.
 //
@@ -175,6 +176,9 @@ private:
     // Color: the stock app's AIR FlavourMKII (stock_flavour.h) with K1 Mode's preset (PadControlledFlavor).
     FlavourMKII color;
     int color_mode = -1;
+    // Granulator: the stock app's PadControlledGranulator (stock_granulator.h), its values as the JUCE ranges give them.
+    PadGranulator gran;
+    void granulator(Fx& f, float* l, float* r, unsigned n);
     std::vector<float> wet[2]; // the reverb's or Half Speed's output, a 64-frame call at most
     bool buffers = true;
     float rate = 44100, bpm = 120, smooth = 0;
