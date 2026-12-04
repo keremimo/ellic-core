@@ -4,6 +4,7 @@
 // with its fused multiply-adds: the constants here are read from its machine code (sample-purist
 // reference/session-1/FINDINGS.md "Pad FX: the AIR parts" and "Knob FX: the AIR effects").
 #include "melodee/engine/stock_air.h"
+#include "melodee/engine/stock_spring_ir.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1564,10 +1565,10 @@ void FinalDelay::process(float* l, float* r, unsigned n, bool start, bool end) {
 // in the stock app). Lines: one of 0.65 s (the input, the pre-delay and four nested all-passes at 0.29 s and on, their
 // lengths 0.275 x 0.72^n of the 0.2 s lines), four of 0.2 s read at 1, 0.72, 0.72^2, 0.72^3 of their length (the
 // last two through one-poles at 2500 Hz) and at 0.05 x 0.72^3 for the sides. The spring's impulse response
-// (stock_spring_ir.inc, from the stock binary) runs on every third frame (sixth above 64 kHz) between two 11 kHz low
-// passes of two all-pass sections each (0.1489, 0.6017 and their 2.2978, 3.2034 terms).
+// (stock_spring_ir.h, read from the stock app on the MPC at run time; with none loaded, no spring) runs on every third
+// frame (sixth above 64 kHz) between two 11 kHz low passes of two all-pass sections each (0.1489, 0.6017 and their
+// 2.2978, 3.2034 terms).
 namespace {
-#include "melodee/engine/stock_spring_ir.inc"
 int wrap(int x, int size) { return x >= size ? x - size : x; }
 } // namespace
 
@@ -1627,7 +1628,7 @@ void SpringReverb::prepare(float r) {
     hist_at = 1;
     dec_n = 3;
     for (float x = r; x > 64000.0f;) { const float was = x; dec_n += dec_n; x *= 0.5f; if (!(was > 128000.0f)) break; }
-    if (r > 46000.0f) { ir = spring_ir_48k; taps = 266; } else { ir = spring_ir_44k; taps = 244; }
+    ir = spring_ir(r > 46000.0f, taps);
     for (unsigned n = 0; n < 6; ++n) set(n, value[n]);
     lc = lc_to; lc_gain = lc_gain_to;
     wet = wet_to; dry = dry_to; width = width_to; rt = rt_to; diff_a = diff_a_to; diff_b = diff_b_to;
