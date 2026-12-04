@@ -280,6 +280,9 @@ void EngineHost::stock_knob_run(unsigned frames) {
             stock_knob_tail = stock_knob_tail > frames ? stock_knob_tail - frames : 0;
         }
     }
+    // A card VST2 effect (phase 9): the rack's plug-in for its entry, every block, as the stock app runs it.
+    if (stock_knob.on && !stock_knob.bypass && stock_knob.vst2())
+        if (PluginRunner* plugin = runner_of(stock_knob.plugin)) plugin->render(io.l, io.r, frames);
     for (unsigned f = 0; f < frames; ++f) stock_knob_filter.process(io.l[f], io.r[f]);
 }
 
@@ -3654,9 +3657,11 @@ void EngineHost::knob_command(const Command& c) {
     case 1: knob.set_param(c.pattern, c.value); knob_in.set_param(c.pattern, c.value); break;
     case 2: knob_heard = c.value & 1; knob_rec = (c.value & 2) != 0; break;
     case 3: knob_tracks = uint16_t(c.position); break;
-    case 5: // the stock app's Knob FX insert (use_stock_pads()): its effect, `position` 1 on, 2 bypassed; its values reset
+    case 5: // the stock app's Knob FX insert (use_stock_pads()): its effect, `position` 1 on, 2 bypassed, bits 8-15 a
+            // card VST2 effect's plug-in entry (phase 9); its values reset
         stock_knob.on = c.position & 1; stock_knob.bypass = (c.position & 2) != 0;
-        if (c.value >= 0 && unsigned(c.value) < stock_knob_fx_count && stock_knob.fx != unsigned(c.value)) {
+        stock_knob.plugin = uint8_t(c.position >> 8);
+        if (c.value >= 0 && c.value < 256 && stock_knob.fx != unsigned(c.value)) {
             stock_knob.fx = uint8_t(c.value);
             stock_knob.values = stock_knob_defaults(stock_knob.fx);
         }

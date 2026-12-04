@@ -4,6 +4,7 @@
 #include "melodee/model/project.h"
 #include "melodee/shell/mpc_project.h"
 #include "melodee/shell/xpj_document.h"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -48,11 +49,14 @@ struct MpcSave {
 // Tune note marked step_tuned its Tuning modifier even at 0, as the stock app records them. A layer's loop crossfade
 // is set to 0 when its Start or loop point is written past 0, and the project's samples list is kept in the stock app's
 // order (xpj_upgrade.h order_samples) whenever something is written.
+// `plugin_states`: each Project::plugins entry's state now; Purist's Knob FX on a card VST2 effect (phase 9) writes its
+// plug-in's (JUCE's fxb) into the insert, which is left as it was without one.
 void save_into_mpc_project(xpj::Document& document, MpcProjectMap& map, const Project& before, const PatternBank& before_patterns,
                            const Project& after, const PatternBank& after_patterns, MpcSave& report,
                            const std::function<uint32_t(const std::string&)>& frames = {},
                            const std::function<std::string(const std::string&)>& sample_name = {}, double new_sequence_bpm = 0,
-                           const std::function<double(const std::string&)>& seconds = {});
+                           const std::function<double(const std::string&)>& seconds = {},
+                           const std::array<std::vector<uint8_t>, max_plugins>* plugin_states = nullptr);
 
 // The name the stock app (1.4.0.8) gives a sample loaded onto a pad: `stem` (the file's name less its extension), or,
 // when `taken` says a sample file of that name is there already, `stem` with three digits added, the first number free

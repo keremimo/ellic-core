@@ -60,6 +60,7 @@
 #include "melodee/engine/stock_comp.h"
 #include "melodee/engine/stock_pad_fx.h"
 #include "melodee/shell/mpc_effect_state.h"
+#include "melodee/shell/stock_vst2.h"
 #include "melodee/model/mod_matrix.h"
 #include "melodee/engine/arp.h"
 #include "melodee/model/note_edits.h"
@@ -447,6 +448,92 @@ void host_sequencer() {
     CHECK(peak > 0.005f);
     CHECK(host.dropped() == 0);
 }
+// The stock app's card VST2 effects (Purist, phase 9; shell/stock_vst2.h): the list read from plugin.json files as the
+// stock app reads them, the knobs, the state it writes (stock run p9's Test Gain), the insert written into an .xpj.
+void stock_vst2_effects() {
+    namespace fs = std::filesystem;
+    const fs::path card = fs::temp_directory_path() / ("core-vst2-" + std::to_string(::getpid()));
+    auto plug = [&](const std::string& folder, const std::string& json, bool library = true) {
+        fs::create_directories(card / "VST2 Plugins" / folder);
+        std::ofstream(card / "VST2 Plugins" / folder / "plugin.json") << json;
+        if (library) std::ofstream(card / "VST2 Plugins" / folder / "x.so") << "x";
+    };
+    plug("purist - VST - Test Gain", R"({"name": "Test Gain", "manufacturer": "purist", "uid": "PtGn", "kind": "effect", "numInputs": 2, "file64": "x.so"})");
+    plug("purist - VST - Knob Test", R"({"name": "Knob Test", "manufacturer": "purist", "uid": "0x10", "kind": "effect", "file64": "x.so",
+        "shortName": "KnobTst", "knobs": [{"parameter": 2, "label": "Drive"}, {"parameter": 0}, {"parameter": 30}],
+        "shiftKnobs": [{"parameter": 5, "label": "Mute"}, {"parameter": 1.5}]})");
+    plug("a synth", R"({"name": "A Synth", "isInstrument": true, "file64": "x.so"})");
+    plug("no file", R"({"name": "No File", "kind": "effect", "file64": "y.so"})");
+    plug("not json", "{name");
+    plug("aardvark", R"({"name": "aardvark long effect name", "uid": 1234, "isInstrument": false, "file": "x.so"})");
+    const std::string top = card.string();
+    const auto& list = stock_vst2_scan(top);
+    CHECK(list.size() == 3); // by name, any case: effects with a library only
+    CHECK(list[0].name == "aardvark long effect name" && list[0].short_name == "aardvark lon" && list[0].uid == 1234);
+    CHECK(list[1].name == "Knob Test" && list[1].short_name == "KnobTst" && list[1].uid == 16 && list[1].inputs == 0 && list[1].outputs == 2);
+    CHECK(list[2].name == "Test Gain" && list[2].uid == 1349797742 && list[2].inputs == 2 && list[2].maker == "purist");
+    CHECK(&stock_vst2_scan("") == &list && stock_vst2_list().size() == 3 && stock_knob_list_count() == stock_knob_fx_count + 3);
+    const unsigned knob = stock_knob_fx_count + 1, gain = stock_knob_fx_count + 2;
+    CHECK(stock_knob_param(knob, 0) == 2 && stock_knob_label(knob, 0) == "Drive");
+    CHECK(stock_knob_param(knob, 1) == 0 && stock_knob_label(knob, 1) == "Param 1");
+    CHECK(stock_knob_param(knob, 2) == -1 && stock_knob_label(knob, 2) == "-"); // past the values kept
+    CHECK(stock_knob_param(knob, 3) == 5 && stock_knob_label(knob, 3) == "Mute" && stock_knob_param(knob, 4) == -1 && stock_knob_param(knob, 5) == -1);
+    for (unsigned k = 0; k < 6; ++k) CHECK(stock_knob_param(gain, k) == int(k) && stock_knob_label(gain, k) == "Param " + std::to_string(k + 1));
+    CHECK(stock_knob_text(gain, 0, 0.5f).empty() && stock_knob_fill(gain, 0, 0.71f) == 0.71f && stock_knob_from_cc(gain, 0, 90) == 0.71f);
+    CHECK(stock_knob_fx(gain).count == 0 && stock_knob_filter_type(gain) == 0 && stock_knob_fx(gain).melodee == EffectKind::None);
+    CHECK(stock_vst2_find((card / "VST2 Plugins/purist - VST - Test Gain/x.so").string()) == 2);
+    CHECK(stock_vst2_find("/media/other/VST2 Plugins/purist - VST - Test Gain/x.so") == 2 && stock_vst2_find("/media/x/y.so") == -1);
+    // Stock run p9's Test Gain state: an FxBk bank of one program, six values.
+    const std::string state = "236.CMlaKA....fQ3IzZ....A.EcG4F..L.5....A..........................................................."
+                              "...................................................................................................."
+                              "............CMlaKA....fQ3MzZ....A.EcG4F..L.5....F.....................................vOJzSb+.D....."
+                              "..vO.B.......7SDqWH";
+    const auto fxb = state_base64_decode(state);
+    std::vector<float> values;
+    CHECK(fxb.size() == 236 && read_vst2_fxb_values(fxb, 0, values) && values.size() == 6);
+    CHECK(values[0] == 0.54f && values[1] == 0.75f && values[2] == 0 && values[3] == 1 && values[4] == 0 && values[5] == 0.57f);
+    CHECK(!read_vst2_fxb_values(std::vector<uint8_t>(fxb.begin(), fxb.begin() + 100), 0, values));
+    // The insert written as the stock app writes it: the description from plugin.json, the plug-in's state.
+    xpj::Document doc;
+    const std::string insert = R"({"index": 0, "plugin": {"version": 2, "is64Bits": true, "description": {"version": 1, "name": "LP Filter",
+        "descriptiveName": "LP Filter", "pluginFormatName": "MPC", "category": "", "manufacturerName": "Akai Professional",
+        "fileOrIdentifier": "LP Filter", "uid": 1094932066, "isInstrument": false, "numInputChannels": 2, "numOutputChannels": 2},
+        "state": "x", "programNumber": 0, "presetName": "", "presetEdited": false}, "enable": true})";
+    CHECK(xpj::parse(R"({"data": {"tracks": [], "mixer": {"submixes": [{"mixable": {"inserts": {"insertsEnabled": true, "effects": [)" + insert + "]}}}]}}}", doc).empty());
+    auto before = std::make_unique<Project>(), after = std::make_unique<Project>();
+    auto patterns = std::make_unique<PatternBank>();
+    before->stock_knob.on = true;
+    after->stock_knob = before->stock_knob;
+    after->stock_knob.fx = uint8_t(gain); after->stock_knob.plugin = 3; after->stock_knob.values = {0.54f, 0.75f};
+    std::array<std::vector<uint8_t>, max_plugins> states;
+    states[3] = fxb;
+    MpcProjectMap map;
+    MpcSave report;
+    save_into_mpc_project(doc, map, *before, *patterns, *after, *patterns, report, {}, {}, 0, {}, &states);
+    const xpj::Value& d = doc.root.find("data")->find("mixer")->find("submixes")->items[0].find("mixable")->find("inserts")->find("effects")->items[0];
+    const xpj::Value& desc = *d.find("plugin")->find("description");
+    CHECK(report.effects == 1 && desc.find("name")->text == "Test Gain" && desc.find("pluginFormatName")->text == "VST");
+    CHECK(desc.find("fileOrIdentifier")->text == list[2].path && desc.find("uid")->integer() == 1349797742 && desc.find("manufacturerName")->text == "purist");
+    CHECK(d.find("plugin")->find("state")->text == state_base64_encode(fxb) && state_base64_decode(d.find("plugin")->find("state")->text) == fxb);
+    // Back to the LP Filter: the description's format too.
+    auto lp = std::make_unique<Project>();
+    lp->stock_knob.on = true;
+    MpcSave again;
+    save_into_mpc_project(doc, map, *after, *patterns, *lp, *patterns, again, {}, {}, 0, {}, &states);
+    CHECK(again.effects == 1 && desc.find("name")->text == "LP Filter" && desc.find("pluginFormatName")->text == "MPC" && desc.find("uid")->integer() == 1094932066);
+    // Without the plug-in's state the insert stays as it is.
+    MpcSave none;
+    save_into_mpc_project(doc, map, *lp, *patterns, *after, *patterns, none, {}, {}, 0, {}, nullptr);
+    CHECK(none.effects == 0 && none.left_out == 1 && desc.find("name")->text == "LP Filter");
+    // Kept in the project's own file with its plug-in entry.
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*after, *patterns), *back, *back_bank).empty() && back->stock_knob == after->stock_knob && back->stock_knob.vst2());
+    CHECK(plugin_used_by(*after, 3) && !plugin_used_by(*after, 2));
+    std::error_code e;
+    fs::remove_all(card, e);
+}
+
 // The stock app's Knob FX insert (use_stock_pads()): a kit's pads through it play on their tick's frame, one dispatch a
 // block or not (the insert ran before the kits' engines in their jobs and heard the block before, 128 frames late).
 void stock_knob_on_time() {
@@ -13368,6 +13455,7 @@ int main() {
     layouts();
     host_sequencer();
     stock_knob_on_time();
+    stock_vst2_effects();
     solo_empty_track();
     audition_level_host();
     drum_racks();

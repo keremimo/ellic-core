@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #include "melodee/engine/stock_knob_fx.h"
 #include "melodee/shell/mpc_effect_state.h"
+#include "melodee/shell/stock_vst2.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -45,7 +46,13 @@ template <unsigned N> constexpr Knob list(const char* label, int param, const ch
 constexpr float hp_hz[2] {10, 20000}, lp_hz[2] {22, 20000}, bp_hz[2] {55, 20000};
 constexpr int hp_type = 7, lp_type = 3; // High 2, Low 4 (stock's own); BP Filter is its AIR Filter (stock_air.h)
 
-const Knob& knob_of(unsigned fx, unsigned k) { return knobs[fx % stock_knob_fx_count][k % 6]; }
+const Knob& knob_of(unsigned fx, unsigned k) { return stock_knob_is_vst2(fx) ? none : knobs[fx][k % 6]; }
+// A card VST2 effect's list entry, null none (or not one).
+const StockVst2* vst2_of(unsigned fx) {
+    const auto& list = stock_vst2_list();
+    return stock_knob_is_vst2(fx) && fx - stock_knob_fx_count < list.size() ? &list[fx - stock_knob_fx_count] : nullptr;
+}
+constexpr StockKnobFx vst2_entry {"VST2", "VST2", StockKnobIcon::Plug, "", "", "", 0, "", 0, EffectKind::None};
 
 // The state's layout: AIR's (its name in 64 bytes, a version and a count, then the values), a list of named values
 // (a name's length in 8 bytes, the name, the value) or JUCE's XML (<param id=".." value=".."/>).
@@ -94,15 +101,27 @@ std::string number(const char* format, double v) { char t[32]; std::snprintf(t, 
 
 } // namespace
 
-const StockKnobFx& stock_knob_fx(unsigned index) { return effects[index % stock_knob_fx_count]; }
+unsigned stock_knob_list_count() { return stock_knob_fx_count + unsigned(stock_vst2_list().size()); }
 
-int stock_knob_param(unsigned fx, unsigned k) { return k < 6 ? knob_of(fx, k).param : -1; }
+const StockKnobFx& stock_knob_fx(unsigned index) { return stock_knob_is_vst2(index) ? vst2_entry : effects[index]; }
 
-std::string stock_knob_label(unsigned fx, unsigned k) { return k < 6 ? knob_of(fx, k).label : "-"; }
+int stock_knob_param(unsigned fx, unsigned k) {
+    if (k >= 6) return -1;
+    if (!stock_knob_is_vst2(fx)) return knob_of(fx, k).param;
+    const StockVst2* v = vst2_of(fx);
+    return v && v->param[k] >= 0 && unsigned(v->param[k]) < stock_knob_values ? v->param[k] : -1; // past the values kept: none
+}
+
+std::string stock_knob_label(unsigned fx, unsigned k) {
+    if (k >= 6) return "-";
+    if (!stock_knob_is_vst2(fx)) return knob_of(fx, k).label;
+    const StockVst2* v = vst2_of(fx);
+    return v && stock_knob_param(fx, k) >= 0 ? stock_vst2_label(*v, k) : "-";
+}
 
 float stock_knob_from_cc(unsigned fx, unsigned k, int cc) {
     const double v = double(std::lround(std::clamp(cc, 0, 127) * 100.0 / 127.0)) / 100.0; // hundredths of the CC
-    const unsigned n = k < 6 ? steps[fx % stock_knob_fx_count][k] : 0;               // a value kept in steps: the nearest
+    const unsigned n = k < 6 && !stock_knob_is_vst2(fx) ? steps[fx][k] : 0;          // a value kept in steps: the nearest
     return n ? float(std::floor(v * n + 0.5) / n) : float(v);
 }
 std::string stock_knob_text(unsigned fx, unsigned k, float v) {
@@ -251,11 +270,12 @@ float stock_knob_res(unsigned fx, float res) {
 
 std::array<int16_t, 6> stock_knob_melodee(unsigned fx, const std::array<float, stock_knob_values>& values) {
     std::array<int16_t, 6> out {};
+    if (stock_knob_is_vst2(fx)) return out;
     const auto& info = effect_info(stock_knob_fx(fx).melodee);
     for (unsigned q = 0; q < 6; ++q) {
         const auto& pi = info.params[q];
         out[q] = pi.label ? pi.initial : 0;
-        const int k = feeds[fx % stock_knob_fx_count][q]; // the stock knob whose value sets Melodee's parameter q
+        const int k = feeds[fx][q]; // the stock knob whose value sets Melodee's parameter q
         const int at = k >= 0 ? stock_knob_param(fx, unsigned(k)) : -1;
         if (!pi.label || at < 0) continue;
         out[q] = int16_t(std::lround(pi.min + (pi.max - pi.min) * double(values[size_t(at)])));

@@ -482,13 +482,17 @@ struct Project {
     // values 0..1 in its state's order, and `bypass` when the insert is off (Knob FX's B3). Heard on the kit's pads
     // that go through the submix under EngineHost::use_stock_pads(), whether Knob FX is on or not, as the stock app
     // plays it. Melodee sets none.
+    // A card VST2 effect (phase 9: `fx` past the 28, shell/stock_vst2.h) plays the plug-in of `plugins[plugin]`, which
+    // keeps its own state; `values` then holds its parameters 0-23 as the knobs and its state last showed them.
     struct StockKnob {
         bool on = false, bypass = false;
         uint8_t fx = 9;                     // stock_knob_fx_lp
+        uint8_t plugin = no_plugin;         // a VST2 effect's entry in `plugins`
         std::array<float, 24> values {1.0f, 0.0f};
         float freq() const { return values[0]; }
         float res() const { return values[1]; }
-        bool operator==(const StockKnob& o) const { return on == o.on && bypass == o.bypass && fx == o.fx && values == o.values; }
+        bool vst2() const { return fx >= 28 && plugin < max_plugins; }
+        bool operator==(const StockKnob& o) const { return on == o.on && bypass == o.bypass && fx == o.fx && plugin == o.plugin && values == o.values; }
     };
     StockKnob stock_knob {};
     // The stock app's Compressor (Shift + Pad 5) as an .xpj keeps it, its "Color Compressor" insert on the outputs
@@ -609,6 +613,7 @@ inline unsigned mixer_left_out(const Project& project, bool routes = false) {
 }
 
 inline bool plugin_used_by(const Project& project, unsigned entry) {
+    if (project.stock_knob.on && project.stock_knob.vst2() && project.stock_knob.plugin == entry) return true; // Purist's Knob FX
     for (const auto& t : project.tracks)
         if (t.engine == EngineKind::Plugin && t.plugin == entry) return true;
     for (unsigned n = 0; n < mix_chain_count; ++n)

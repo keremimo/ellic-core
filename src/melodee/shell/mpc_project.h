@@ -27,6 +27,9 @@ struct MpcImport {
     // The song (model/song_steps.h): its steps laid out in Song, steps left out (a sequence not in the file, or past
     // Song's room), and other songs with steps (Song holds one: the first).
     unsigned song_steps = 0, steps_left_out = 0, songs_left_out = 0;
+    // Purist's Knob FX (phase 9): a card VST2 effect's state as the file keeps it (JUCE's fxb), for its entry in
+    // Project::plugins to open with.
+    std::vector<std::pair<unsigned, std::vector<uint8_t>>> plugin_states;
 };
 
 // Where each part of a Melodee project read from an MPC project sits in the file, for writing changes back into it

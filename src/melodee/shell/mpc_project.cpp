@@ -6,6 +6,7 @@
 #include "melodee/engine/engine_info.h"
 #include "melodee/engine/pad_fx_info.h"
 #include "melodee/engine/stock_knob_fx.h"
+#include "melodee/shell/stock_vst2.h"
 #include "melodee/engine/dsp.h"
 #include "melodee/engine/sample_data.h"
 #include "melodee/engine/sampler.h"
@@ -960,12 +961,37 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             if (!effects || effects->isEmpty()) return;
             const auto& effect = effects->getReference(0);
             const std::string state = effect["plugin"]["state"].toString().toStdString();
-            const int fx = stock_knob_fx_index(effect["plugin"]["description"]["name"].toString().toStdString(), state);
-            if (fx < 0) return;
+            const auto& description = effect["plugin"]["description"];
             Project::StockKnob k;
             k.on = true;
-            k.fx = uint8_t(fx);
             k.bypass = !flag(inserts, "insertsEnabled", true) || !flag(effect, "enable", true);
+            if (description["pluginFormatName"].toString() == "VST") {
+                // A card VST2 effect (phase 9): its plug-in from this card's list (shell/stock_vst2.h), with its state
+                // (JUCE's fxb) for the plug-in to open with; its parameters 0-23 as the knobs show them. A plug-in not
+                // on the card: none (the file keeps its insert as it is).
+                const int n = stock_vst2_find(description["fileOrIdentifier"].toString().toStdString());
+                unsigned entry = 0;
+                while (entry < max_plugins && project.plugins[entry].used()) ++entry;
+                if (n < 0 || entry >= max_plugins) return;
+                const auto& vst = stock_vst2_list()[size_t(n)];
+                auto& ref = project.plugins[entry];
+                ref = PluginRef {};
+                std::snprintf(ref.path, sizeof(ref.path), "%s", vst.path.c_str());
+                std::snprintf(ref.name, sizeof(ref.name), "%s", vst.name.c_str());
+                k.fx = uint8_t(stock_knob_fx_count + unsigned(n));
+                k.plugin = uint8_t(entry);
+                k.values = {};
+                const auto fxb = state_base64_decode(state);
+                std::vector<float> values;
+                if (read_vst2_fxb_values(fxb, int(effect["plugin"]["programNumber"]), values))
+                    for (size_t v = 0; v < values.size() && v < k.values.size(); ++v) k.values[v] = std::clamp(values[v], 0.0f, 1.0f);
+                if (!fxb.empty()) report.plugin_states.push_back({entry, fxb});
+                project.stock_knob = k;
+                return;
+            }
+            const int fx = stock_knob_fx_index(description["name"].toString().toStdString(), state);
+            if (fx < 0) return;
+            k.fx = uint8_t(fx);
             k.values = stock_knob_defaults(unsigned(fx));
             read_stock_knob_state(unsigned(fx), state, k.values);
             project.stock_knob = k;

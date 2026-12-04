@@ -813,6 +813,7 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         const auto& k = project.stock_knob;
         w.u8(k.fx); w.u8(k.bypass ? 1 : 0); w.u8(uint8_t(k.values.size()));
         for (float v : k.values) { uint32_t bits; std::memcpy(&bits, &v, 4); w.u32(bits); }
+        if (k.plugin < max_plugins) w.u8(k.plugin); // a card VST2 effect's plug-in entry (phase 9); older builds stop before it
         w.end(at);
     }
     // The stock app's Compressor (Project::stock_comp, sample-purist's Purist): its six values, a float's bits each,
@@ -1315,7 +1316,8 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                 std::memcpy(&v, &bits, 4);
                 if (n < k.values.size() && std::isfinite(v)) k.values[n] = std::clamp(v, 0.0f, 1.0f);
             }
-            if (r.ok && k.fx < 28) project->stock_knob = k;
+            if (!r.done()) k.plugin = uint8_t(r.u8()); // a card VST2 effect's plug-in entry
+            if (r.ok && (k.fx < 28 || k.vst2())) project->stock_knob = k;
         } else if (name == "SCMP") { // the stock app's Compressor (sample-purist's Purist); without it none
             Project::StockComp c;
             for (auto& v : c.values) {
