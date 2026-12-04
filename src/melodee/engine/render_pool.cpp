@@ -77,9 +77,12 @@ void RenderPool::start(unsigned count, int priority, const int* cores) {
     stop();
     stopping.store(false);
     count = std::min<unsigned>(count, unsigned(tids.size()));
+    // The generation the workers start from, read here and not on their own threads: a stop() (or a run) before a
+    // new thread first looks would otherwise be its starting point, and it would wait for the next one forever.
+    uint32_t seen = generation.load(std::memory_order_acquire);
     for (unsigned n = 0; n < count; ++n) {
         int core = cores ? cores[n] : -1;
-        threads.emplace_back([this, n, core] { work(n, core); });
+        threads.emplace_back([this, n, core, seen] { work(n, core, seen); });
         sched_param param {};
         param.sched_priority = priority;
         pthread_setschedparam(threads.back().native_handle(), SCHED_FIFO, &param); // best effort, as the audio thread's
@@ -136,7 +139,7 @@ void RenderPool::wake() {
     if (sleepers.load(std::memory_order_seq_cst)) wake_all(generation);
 }
 
-void RenderPool::work(unsigned n, int core) {
+void RenderPool::work(unsigned n, int core, uint32_t seen) {
     flush_denormals();
     if (auto setup = worker_setup.load(std::memory_order_acquire)) setup();
 #if defined(__linux__)
@@ -148,7 +151,6 @@ void RenderPool::work(unsigned n, int core) {
 #if defined(__APPLE__)
     pthread_setname_np("melodee-render");
 #endif
-    uint32_t seen = generation.load(std::memory_order_acquire);
     while (true) {
         // Wait for the next run: awake a little when it follows within the block, else asleep at once.
         uint32_t gen = generation.load(std::memory_order_acquire);

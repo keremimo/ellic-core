@@ -4936,6 +4936,25 @@ void render_worker_setup() {
     CHECK(setups_run.load() == 2 && setup_on_worker.load() == 2); // once a worker, on the worker, not again a run
 }
 
+// A pool stopped before its workers first run (engine/render_pool.h): stop() returns. A worker that read the
+// generation on its own thread after stop() had bumped it waited for the next one, and stop() joined it forever.
+void render_pool_early_stop() {
+    set_worker_setup([] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }); // the workers start late
+    std::atomic<bool> stopped {false};
+    std::thread starter([&] {
+        for (int round = 0; round < 3; ++round) {
+            RenderPool pool;
+            pool.start(2, 0);
+            pool.stop();
+        }
+        stopped.store(true);
+    });
+    for (int wait = 0; wait < 5000 && !stopped.load(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(stopped.load()); // three stops within 5 s, not a hang
+    starter.join();
+    set_worker_setup(nullptr);
+}
+
 // Rendering on several cores (engine/render_pool.h): a busy project sounds the same, sample for sample, with
 // render workers sharing every block as with the audio thread alone; and the workers did share them.
 void parallel_render() {
@@ -13416,6 +13435,7 @@ int main() {
     stream_pager();
     parallel_render();
     render_worker_setup();
+    render_pool_early_stop();
     one_dispatch();
     loops_and_buses_parallel();
     overload_guard();

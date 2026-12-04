@@ -70,7 +70,7 @@ private:
     using Call = void (*)(void*, unsigned);
     void dispatch(unsigned count, Call call, void* context, bool more);
     bool claim(uint32_t generation); // one job of that run, if any is left; false when none
-    void work(unsigned n, int core);
+    void work(unsigned n, int core, uint32_t seen);
 
     std::vector<std::thread> threads;
     std::array<std::atomic<int>, 8> tids {};
