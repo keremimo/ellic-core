@@ -22,6 +22,10 @@ std::string parse_mpc_program(const std::string& text, KeygroupProgram& program)
 // Any MPC program's bytes, read into that tree: an .xpm's XML, or the MPC 3's
 // gzip JSON (an .xty track, or an .xpm saved by MPC 3). Empty on success.
 std::string read_program(const std::string& path, const std::string& bytes, KeygroupProgram& program);
+// Issue 62: each layer naming a slice of its file (SliceIndex) gets that slice's start and end from the WAV's
+// own slices, unless the program gives it a region inside the file. For XML and JSON programs alike; an .xpj
+// keygroup track's tree too.
+void resolve_program_slices(const std::string& path, KeygroupProgram& program);
 
 // An .xpm or an .xty: an MPC program, by its name.
 bool is_mpc_program(const std::string& path);
