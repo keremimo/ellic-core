@@ -1192,6 +1192,8 @@ void arrange() {
         host->send({Command::Type::Play, 0, 0, 6, 1}); // from bar 7 of 8
         for (unsigned n = 0; n < 2000; ++n) host->render(block.data(), 128, 1); // past bar 8's end
         CHECK(!host->playing());
+        // The playhead stays on the song's end line, not back at the start of its last bar.
+        CHECK(host->song_bar() == 8 && host->ticks() % project->bar_ticks() == 0);
     }
     // A clip changed for another pattern in its place while it plays: the new pattern from the next bar, where the
     // clip has it by then (the old one played on to the clip's end).
