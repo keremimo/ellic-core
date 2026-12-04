@@ -12504,7 +12504,9 @@ void stock_compressor_color() {
     std::vector<float> l(441000), r;
     for (size_t n = 0; n < l.size(); ++n) l[n] = std::sin(float(n) * 0.0142476f);
     r = l;
-    for (size_t s = 0; s < l.size(); s += 128) v.process(&l[s], &r[s], 128);
+    // 441000 is not a multiple of 128: the last call is 40 frames (a full 128 wrote 88 frames past both vectors,
+    // which glibc's malloc caught on Linux as "corrupted size vs. prev_size" and the l == r CHECK saw)
+    for (size_t s = 0; s < l.size(); s += 128) v.process(&l[s], &r[s], unsigned(std::min<size_t>(128, l.size() - s)));
     double lo = 1e9, hi = -1e9;
     for (size_t s = 44100; s + 441 < l.size(); s += 441) {
         double c = 0, q = 0;
@@ -12518,6 +12520,11 @@ void stock_compressor_color() {
         hi = std::max(hi, d);
     }
     CHECK(lo > -0.5 && lo < 2 && hi > 30 && hi < 37 && l == r);
+    // a call writes its frames and nothing past them
+    std::vector<float> gl(168, 7.0f), gr(168, 7.0f);
+    v.process(gl.data(), gr.data(), 40);
+    CHECK(std::all_of(gl.begin() + 40, gl.end(), [](float x) { return x == 7.0f; }) &&
+          std::all_of(gr.begin() + 40, gr.end(), [](float x) { return x == 7.0f; }) && gl[0] != 7.0f);
 }
 
 // The stock app's Knob FX list (engine/stock_knob_fx.h, stock run kf): its 28 effects, each insert's state as the stock
