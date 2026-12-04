@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <pthread.h>
 #include <unistd.h>
 #include "melodee/engine/sample_data.h"
 #include "melodee/engine/onsets.h"
@@ -13352,7 +13353,7 @@ void stock_song() {
     std::puts("stock song ok");
 }
 
-int main() {
+static void* run_tests(void*) {
     sample_cents_kept();
     xpj_document_round_trip();
     xpj_upgrade_layout();
@@ -13489,4 +13490,17 @@ int main() {
     sequenced_legato();
     audio_quality();
     std::puts("core ok");
+    return nullptr;
+}
+
+// The tests run on a thread of their own with a 64 MB stack: an EngineHost is 4.3 MB, and a test holding one that
+// calls a helper holding another passes the 8 MB a main thread gets on Linux (and macOS's 8 MB too).
+int main() {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, size_t(64) << 20);
+    pthread_t tests;
+    if (pthread_create(&tests, &attr, run_tests, nullptr) != 0) { std::fprintf(stderr, "no test thread\n"); return 1; }
+    pthread_join(tests, nullptr);
+    pthread_attr_destroy(&attr);
 }
