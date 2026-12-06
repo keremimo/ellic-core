@@ -498,6 +498,12 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
     w.u8(pattern_count);
     for (auto v : project.pattern_tempo) w.u16(v);
     w.end(at);
+    if (std::any_of(project.pattern_signature.begin(), project.pattern_signature.end(), [](uint8_t v) { return v != 0; })) {
+        at = w.begin("PSIG"); // issue 93: each pattern's own time signature (index + 1, 0 none); without it none
+        w.u8(pattern_count);
+        for (auto v : project.pattern_signature) w.u8(v);
+        w.end(at);
+    }
     at = w.begin("SONG");
     const auto& song = project.song;
     w.u16(song.count);
@@ -1990,6 +1996,12 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             for (unsigned n = 0; n < count && r.ok; ++n) {
                 unsigned bpm = r.u16();
                 if (r.ok && n < pattern_count) project->pattern_tempo[n] = uint16_t(bpm ? std::clamp<unsigned>(bpm, 300, 3000) : 0);
+            }
+        } else if (name == "PSIG") { // issue 93
+            unsigned count = r.u8();
+            for (unsigned n = 0; n < count && r.ok; ++n) {
+                unsigned v = r.u8();
+                if (r.ok && n < pattern_count) project->pattern_signature[n] = uint8_t(v <= time_signature_count ? v : 0);
             }
         } else if (name == "SONG") {
             auto& song = project->song;

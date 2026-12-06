@@ -913,6 +913,7 @@ private:
     void let_go(unsigned t);          // what track t plays goes to its release now, one-shots too (as a double Stop)
     double quarter_samples() const { return tick_length() * ticks_per_quarter; }
     void follow_tempo();  // the tempo now: the global one, or the lead pattern's own (BPM per pattern)
+    void follow_signature(); // issue 93: the time signature now: the project's, or the lead pattern's own (BPM per pattern)
     bool skipped(Slot& slot, unsigned key, uint32_t tick);
 
     SpscQueue<4096, Command> queue;
@@ -1290,7 +1291,13 @@ private:
     bool seq_tempo = false;
     std::array<uint16_t, pattern_count> pattern_tempo {};
     uint8_t lead = 0;
-    unsigned bar = 4 * ticks_per_quarter, beat = ticks_per_quarter; // the time signature, in ticks
+    unsigned bar = 4 * ticks_per_quarter, beat = ticks_per_quarter; // the time signature in play, in ticks
+    // Issue 93: the project's (Signature), each pattern's own (PatternSignature, time_signatures index + 1, 0 none),
+    // and the tick the bars in play count from: where the lead pattern took another signature (follow_signature()).
+    unsigned base_bar = 4 * ticks_per_quarter, base_beat = ticks_per_quarter;
+    std::array<uint8_t, pattern_count> pattern_signature {};
+    uint32_t bar_origin = 0;
+    uint32_t bar_phase() const { return song_mode ? tick_now % bar : (tick_now - std::min(bar_origin, tick_now)) % bar; }
     uint32_t count_left = 0; // Count-In: ticks of the bar counted before the song starts
     uint8_t swing = 50;
     bool running = false;

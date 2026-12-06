@@ -1070,15 +1070,23 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
         }
     }();
 
-    // One time signature for every pattern, as in Melodee: the first sequence's.
+    // The project's time signature: the first sequence's. Under BPM per pattern (sequence tempos) each other sequence
+    // with another one keeps it as its pattern's own (issue 93).
+    auto signature_of = [&](const juce::var& sequence) -> int {
+        const auto* signatures = sequence["timeSignatureTrack"]["timeSignatures"].getArray();
+        if (!signatures || signatures->isEmpty()) return -1;
+        const auto& first = signatures->getReference(0);
+        int beat = integer(first, "beatLength", 960), unit = beat > 0 ? 3840 / beat : 4, beats = integer(first, "beatsPerBar", 4);
+        for (unsigned n = 0; n < time_signature_count; ++n)
+            if (time_signatures[n].beats == beats && time_signatures[n].unit == unit) return int(n);
+        return -1;
+    };
     if (!sequences.empty()) {
-        const auto* signatures = (*sequences.begin()->second)["timeSignatureTrack"]["timeSignatures"].getArray();
-        if (signatures && !signatures->isEmpty()) {
-            const auto& first = signatures->getReference(0);
-            int beat = integer(first, "beatLength", 960), unit = beat > 0 ? 3840 / beat : 4, beats = integer(first, "beatsPerBar", 4);
-            for (unsigned n = 0; n < time_signature_count; ++n)
-                if (time_signatures[n].beats == beats && time_signatures[n].unit == unit) project.signature = uint8_t(n);
-        }
+        if (int first = signature_of(*sequences.begin()->second); first >= 0) project.signature = uint8_t(first);
+        if (project.seq_tempo)
+            for (const auto& [n, sequence] : sequences)
+                if (int own = signature_of(*sequence); own >= 0 && own != int(project.signature) && n < pattern_count)
+                    project.pattern_signature[n] = uint8_t(own + 1);
     }
 
     // The stock app's Song (Purist): the first song's steps as they are, a sequence not in the file too (it plays as

@@ -6486,6 +6486,18 @@ void plugin_transport() {
     play(2);
     CHECK(plugin.heard.back().bpm == 90 && plugin.heard.back().sig_beats == 6 && plugin.heard.back().sig_unit == 8);
     host.send({Command::Type::Signature, 0, 0, ticks_per_quarter, 4 * ticks_per_quarter});
+    // Issue 93: under BPM per pattern the lead pattern's own signature (P1 in 7/8); off, the project's again.
+    host.send({Command::Type::Stop});
+    host.send({Command::Type::PatternSignature, 0, 0, 0, 13});
+    host.send({Command::Type::SeqTempo, 0, 0, 0, 1});
+    plugin.heard.clear();
+    play(2);
+    CHECK(plugin.heard.back().sig_beats == 7 && plugin.heard.back().sig_unit == 8);
+    host.send({Command::Type::SeqTempo, 0, 0, 0, 0});
+    plugin.heard.clear();
+    play(2);
+    CHECK(plugin.heard.back().sig_beats == 4 && plugin.heard.back().sig_unit == 4);
+    host.send({Command::Type::PatternSignature, 0, 0, 0, 0});
 }
 
 // Roadmap P0: a hit lands in Seq Record where it was heard, and plays at its own frame, a block late.
