@@ -59,6 +59,10 @@ class SamplerEngine final : public Engine {
 public:
     // The short loop for plain runs (run_plain()); off, every frame takes the full one (the tests compare the two).
     static inline bool plain_runs = true;
+    // Issue 82, Settings > PADS > Slice fade: the frames (at 44.1 kHz) a region's edges inside its file fade over
+    // (edge_gain()), 2 ms unless the setting says longer. Set on the audio thread (Command SliceFade), read there.
+    static inline double edge_frames = 0.002 * dsp::model_rate;
+    static void set_slice_fade(unsigned ms) { edge_frames = std::clamp(ms, 1u, 50u) * 0.001 * dsp::model_rate; }
     static inline thread_local unsigned plain_taken = 0; // runs it played, on this thread (for the tests)
     // Within a short run, the frames of a voice that only holds its sustain, without the tests that cannot change
     // (held_run() in sampler.cpp). Off: frame by frame as before, for the tests that compare the two.
@@ -286,7 +290,7 @@ private:
         bool turned = false;
         uint32_t xfade = 0, total = 0;
         // A one shot's region edges inside the file (a chop's slices, a trimmed
-        // pad): faded over slice_edge so a cut mid-wave does not click.
+        // pad): faded over edge_frames (Slice fade) so a cut mid-wave does not click.
         bool edge_in = false, edge_out = false;
         // A zone of an instrument: its note, what cuts it, its loop's ends, and its stream.
         bool zone = false, loop_held = false, capped = false, starved = false, played = false;

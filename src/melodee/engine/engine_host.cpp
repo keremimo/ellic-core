@@ -1414,6 +1414,7 @@ void EngineHost::apply(const Command& c) {
                 if (s.sampler.pad_muted(pad)) s.sampler.set_pad_mute(pad, true);
         midi_silenced();
         break;
+    case Type::SliceFade: SamplerEngine::set_slice_fade(unsigned(std::max<int>(1, c.value))); break;
     case Type::TrackSpeed: speeds_now[c.track % track_count].store(uint8_t(std::clamp<int>(c.value, 0, int(speed_count) - 1)), std::memory_order_relaxed); break;
     case Type::TrackDirection: directions_now[c.track % track_count].store(uint8_t(direction_of(unsigned(std::max<int>(0, c.value)))), std::memory_order_relaxed); break;
     case Type::AudioRegions: // freeze plan F3

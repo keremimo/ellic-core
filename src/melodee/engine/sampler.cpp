@@ -15,7 +15,6 @@ namespace melodee {
 using namespace sampler;
 
 // A one shot's region edges inside its file fade over 2 ms of the sample (edge_gain).
-constexpr double slice_edge = 0.002 * dsp::model_rate;
 
 SamplerEngine::SamplerEngine() {
     const auto& info = engine_info(EngineKind::Sampler);
@@ -378,7 +377,7 @@ void SamplerEngine::reach(Voice& v, const PadSound& sound) {
     const bool was_reverse = v.reverse;
     const double was_at = v.stretch ? v.place : v.position;
     // Within a region edge's fade of it counts as reached: the fade would come in a step.
-    const double at = v.stretch ? v.place : v.position, edge = slice_edge * v.scale;
+    const double at = v.stretch ? v.place : v.position, edge = edge_frames * v.scale;
     if (!sound.loop && (reverse ? at < start + edge : at >= end - 1 - edge)) { v.choked = true; return; }
     v.reverse = reverse;
     v.start = !reverse && at < start + edge ? std::min(v.start, uint32_t(std::max(0.0, at))) : start;
@@ -1002,14 +1001,14 @@ float SamplerEngine::frames_left(const Voice& v, double at, double speed) const 
 }
 
 // A region that starts or ends inside its file (a chop's slice, a trimmed
-// pad) fades in and out over 2 ms of the sample at those edges, whichever
+// pad) fades in and out over 2 ms of the sample (issue 82: Settings' Slice fade, up to 20 ms) at those edges, whichever
 // way it plays, so a cut mid-wave does not click (shell/chop.h's Zero Snap
 // puts the cuts on zero crossings; this catches what is left: stereo, DC,
 // deep bass). A loop has no fades: it would dip at every turn.
 float SamplerEngine::edge_gain(const Voice& v, double at) {
     double g = 1;
-    if (v.edge_in) g = std::min(g, (at - v.start) / (slice_edge * v.scale)); // 2 ms at the frames it reads
-    if (v.edge_out) g = std::min(g, ((v.end - 1) - at) / (slice_edge * v.scale));
+    if (v.edge_in) g = std::min(g, (at - v.start) / (edge_frames * v.scale)); // 2 ms (Slice fade) at the frames it reads
+    if (v.edge_out) g = std::min(g, ((v.end - 1) - at) / (edge_frames * v.scale));
     return float(std::clamp(g, 0.0, 1.0));
 }
 
@@ -1132,7 +1131,7 @@ bool SamplerEngine::plain_run(const Voice& v, unsigned frames) const {
     // Everywhere it can read this run, with a frame to spare.
     const double travel = double(frames + 1) * v.step;
     const double lo = v.reverse ? v.position - travel : v.position, hi = v.reverse ? v.position : v.position + travel;
-    const double edge = slice_edge * v.scale;
+    const double edge = edge_frames * v.scale;
     if (v.edge_in && lo - v.start < edge) return false;           // edge_gain() is exactly 1 from here
     if (v.edge_out && (v.end - 1) - hi < edge) return false;
     if (!v.loop && (v.tail > 0 || v.filter_tail > 0)) {            // voice_out()'s fades to the end not begun
