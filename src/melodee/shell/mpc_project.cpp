@@ -449,6 +449,62 @@ const juce::var& clip_of(const juce::var& sequence, const juce::String& track) {
     return nothing;
 }
 
+// A pattern's length in pulses: its clip's own in a Clip Matrix row (clip_matrix_rows()), else its sequence's.
+double pulses_of(const juce::var& sequence, const juce::var& clip) {
+    if (clip.hasProperty("matrixPulses")) return number(clip, "matrixPulses", 3840);
+    return number(sequence, "lengthPulses", 3840);
+}
+
+// MPC 3's Clip Matrix (engineMode "Clip Matrix", issue 96): the clips are in sharedClipMatrixData's rows, each a row of
+// clips by track name, and the project's one sequence holds none. Each row as a sequence: its name, the master tempo
+// (or the row's own), and each clip from its start to its end (events moved to 0), the row as long as its longest clip
+// and each clip keeping its own length (matrixPulses). Rows with no clip are left out.
+std::vector<juce::var> clip_matrix_rows(const juce::var& data) {
+    std::vector<juce::var> rows;
+    const auto* matrix = data["sharedClipMatrixData"].getArray();
+    if (!matrix) return rows;
+    for (const auto& row : *matrix) {
+        juce::Array<juce::var> clips;
+        double longest = 0;
+        if (const auto* list = row["clips"].getArray())
+            for (const auto& entry : *list) {
+                const auto& source = entry["value"];
+                const double start = number(source, "startPulses"), end = number(source, "endPulses", start + 3840);
+                if (end <= start) continue;
+                juce::Array<juce::var> events;
+                if (const auto* from = source["eventList"]["events"].getArray())
+                    for (const auto& event : *from) {
+                        const double at = number(event, "time");
+                        if (at < start || at >= end) continue;
+                        auto* moved = new juce::DynamicObject(*event.getDynamicObject());
+                        moved->setProperty("time", at - start);
+                        events.add(juce::var(moved));
+                    }
+                auto* list_obj = new juce::DynamicObject(*source["eventList"].getDynamicObject());
+                list_obj->setProperty("events", events);
+                auto* clip = new juce::DynamicObject(*source.getDynamicObject());
+                clip->setProperty("eventList", juce::var(list_obj));
+                clip->setProperty("matrixPulses", end - start);
+                auto* keyed = new juce::DynamicObject();
+                keyed->setProperty("key", entry["key"]);
+                keyed->setProperty("value", juce::var(clip));
+                clips.add(juce::var(keyed));
+                longest = std::max(longest, end - start);
+            }
+        if (clips.isEmpty()) { rows.emplace_back(); continue; }
+        auto* sequence = new juce::DynamicObject();
+        sequence->setProperty("name", row["name"]);
+        const double tempo = number(row, "optionalTempo");
+        sequence->setProperty("bpm", tempo > 0 ? tempo : number(data, "masterTempo", 120));
+        sequence->setProperty("lengthPulses", longest);
+        juce::Array<juce::var> maps;
+        maps.add(juce::var(clips));
+        sequence->setProperty("trackClipMaps", maps);
+        rows.emplace_back(sequence);
+    }
+    return rows;
+}
+
 bool has_notes(const juce::var& clip) {
     if (const auto* events = clip["eventList"]["events"].getArray())
         for (const auto& event : *events)
@@ -640,6 +696,21 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             }
         }
 
+    // Clip Matrix (issue 96): its rows in place of the sequences, which hold no clips there.
+    const auto matrix = data["engineMode"].toString() == "Clip Matrix" ? clip_matrix_rows(data) : std::vector<juce::var> {};
+    bool matrix_clips = false;
+    for (const auto& row : matrix) matrix_clips = matrix_clips || row.isObject();
+    if (matrix_clips) {
+        sequences.clear();
+        if (map) map->sequence.fill(-1); // not written back: the file's rows are not sequences
+        report.over_limit = 0;
+        for (size_t n = 0; n < matrix.size(); ++n) {
+            if (!matrix[n].isObject()) continue;
+            if (n < pattern_count) sequences[unsigned(n)] = &matrix[n];
+            else ++report.over_limit;
+        }
+    }
+
     // Notes' Sample Slice modifiers: the slice itself (Absolute, as the MPC Sample saves it) or an offset (Relative).
     const bool slices_relative = data["modifierPlaybackProperties"]["Sample Slice"].toString() == "Relative";
     if (map) map->slices_relative = slices_relative;
@@ -685,7 +756,7 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             track.mix.mute = flag(mix, "mute") || flag(source, "mute");
             track.mix.solo = flag(mix, "solo");
             for (const auto& [n, sequence] : sequences)
-                patterns.at[index][n].length = uint32_t(std::clamp<int64_t>(int64_t(number(*sequence, "lengthPulses", 3840) / mpc_ticks_per_tick), 1, project.max_length()));
+                patterns.at[index][n].length = uint32_t(std::clamp<int64_t>(int64_t(pulses_of(*sequence, clip_of(*sequence, name)) / mpc_ticks_per_tick), 1, project.max_length()));
             for (const auto& [n, event] : firsts) {
                 const auto& audio = (*event)["audio"];
                 const std::string file = audio["sample"]["path"].toString().toStdString();
@@ -747,7 +818,7 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
             ++report.pads;
             for (const auto& [n, sequence] : sequences) {
                 auto& pattern = patterns.at[index][n];
-                pattern.length = uint32_t(std::clamp<int64_t>(int64_t(number(*sequence, "lengthPulses", 3840) / mpc_ticks_per_tick), 1, project.max_length()));
+                pattern.length = uint32_t(std::clamp<int64_t>(int64_t(pulses_of(*sequence, clip_of(*sequence, name)) / mpc_ticks_per_tick), 1, project.max_length()));
                 pattern.free = false; // the sequence's length, notes or not
                 report.notes += read_keys(clip_of(*sequence, name), pattern);
             }
@@ -839,7 +910,7 @@ std::string import_mpc_project(const std::vector<uint8_t>& file, const std::stri
         }
         for (const auto& [n, sequence] : sequences) {
             auto& pattern = patterns.at[index][n];
-            pattern.length = uint32_t(std::clamp<int64_t>(int64_t(number(*sequence, "lengthPulses", 3840) / mpc_ticks_per_tick), 1, project.max_length()));
+            pattern.length = uint32_t(std::clamp<int64_t>(int64_t(pulses_of(*sequence, clip_of(*sequence, name)) / mpc_ticks_per_tick), 1, project.max_length()));
             pattern.free = false; // the sequence's length, notes or not
             report.notes += read_notes(clip_of(*sequence, name), pad_of_note, slices_relative, pattern, stock_steps);
             // The stock app's RT Swing (Purist): the clip's quantisation strength, played at 1/16 with 75 % swing.
