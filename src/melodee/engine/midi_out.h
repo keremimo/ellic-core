@@ -222,8 +222,8 @@ public:
             for (;;) {
                 double at = (next_cv / ppqn_ - beats) * quarter_samples;
                 if (at >= frames) break;
-                // High for 5 ms, or half the pulse's period when they come faster.
-                double width = std::min(0.005 * rate, quarter_samples / ppqn_ / 2);
+                // High for half the pulse's period, as stock 1.3.0.12 drives SYNC OUT (measured on the jack).
+                double width = quarter_samples / ppqn_ / 2;
                 MidiOutEvent e; e.kind = MidiOutEvent::Kind::CvHigh; e.frame = at_frame(frame, at); emit(e);
                 e.kind = MidiOutEvent::Kind::CvLow; e.frame = at_frame(frame, at + std::max(1.0, width)); emit(e);
                 next_cv += 1;
