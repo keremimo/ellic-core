@@ -455,10 +455,32 @@ double pulses_of(const juce::var& sequence, const juce::var& clip) {
     return number(sequence, "lengthPulses", 3840);
 }
 
+// The tempo a Clip Matrix row without its own plays at (issue 131): the master tempo while it is on, else the
+// project's own sequence's, as the MPC plays it (a project kept masterTempo 128 beside its sequence's 115).
+double matrix_tempo(const juce::var& data) {
+    if (!flag(data, "masterTempoEnabled"))
+        if (const auto* list = data["sequences"].getArray())
+            for (const auto& entry : *list)
+                if (integer(entry, "key", -1) == integer(data, "currentSequence") && number(entry["value"], "bpm") > 0)
+                    return number(entry["value"], "bpm");
+    return number(data, "masterTempo", 120);
+}
+
+// The part of a Clip Matrix clip that plays over and over: its loop (loopStartPulses to loopEndPulses) when Loop is on,
+// else its start to its end (issue 131: a looped fill of one bar kept two, from start to end).
+std::pair<double, double> clip_span(const juce::var& clip) {
+    const double start = number(clip, "startPulses"), end = number(clip, "endPulses", start + 3840);
+    if (flag(clip, "loop") && clip.hasProperty("loopEndPulses")) {
+        const double from = number(clip, "loopStartPulses", start), to = number(clip, "loopEndPulses");
+        if (to > from) return {from, to};
+    }
+    return {start, end};
+}
+
 // MPC 3's Clip Matrix (engineMode "Clip Matrix", issue 96): the clips are in sharedClipMatrixData's rows, each a row of
-// clips by track name, and the project's one sequence holds none. Each row as a sequence: its name, the master tempo
-// (or the row's own), and each clip from its start to its end (events moved to 0), the row as long as its longest clip
-// and each clip keeping its own length (matrixPulses). Rows with no clip are left out.
+// clips by track name, and the project's one sequence holds none. Each row as a sequence: its name, its tempo
+// (matrix_tempo(), or the row's own), and each clip's span (clip_span(), events moved to 0), the row as long as its
+// longest clip and each clip keeping its own length (matrixPulses). Rows with no clip are left out.
 std::vector<juce::var> clip_matrix_rows(const juce::var& data) {
     std::vector<juce::var> rows;
     const auto* matrix = data["sharedClipMatrixData"].getArray();
@@ -469,7 +491,7 @@ std::vector<juce::var> clip_matrix_rows(const juce::var& data) {
         if (const auto* list = row["clips"].getArray())
             for (const auto& entry : *list) {
                 const auto& source = entry["value"];
-                const double start = number(source, "startPulses"), end = number(source, "endPulses", start + 3840);
+                const auto [start, end] = clip_span(source);
                 if (end <= start) continue;
                 juce::Array<juce::var> events;
                 if (const auto* from = source["eventList"]["events"].getArray())
@@ -495,7 +517,7 @@ std::vector<juce::var> clip_matrix_rows(const juce::var& data) {
         auto* sequence = new juce::DynamicObject();
         sequence->setProperty("name", row["name"]);
         const double tempo = number(row, "optionalTempo");
-        sequence->setProperty("bpm", tempo > 0 ? tempo : number(data, "masterTempo", 120));
+        sequence->setProperty("bpm", tempo > 0 ? tempo : matrix_tempo(data));
         sequence->setProperty("lengthPulses", longest);
         juce::Array<juce::var> maps;
         maps.add(juce::var(clips));
