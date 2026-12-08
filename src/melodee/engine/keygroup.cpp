@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <optional>
+#include <set>
 
 namespace melodee {
 namespace {
@@ -224,6 +225,51 @@ std::vector<const KeygroupTags*> keygroup_layers(const KeygroupInstrument& instr
 }
 
 std::string keygroup_sample(const KeygroupTags& layer) { return sample_of(layer); }
+
+std::vector<int> keygroup_simult_targets(const KeygroupInstrument& instrument) {
+    std::vector<int> targets;
+    for (int n = 1; n <= 4; ++n) {
+        auto value = int_at(instrument.tags, ("SimultTarget" + std::to_string(n)).c_str());
+        if (!value || *value < 1 || *value > int(sampler_pads)) continue;
+        if (std::find(targets.begin(), targets.end(), *value) == targets.end()) targets.push_back(*value);
+    }
+    return targets;
+}
+
+void keygroup_merge_simult(const std::vector<KeygroupInstrument*>& instruments, unsigned most) {
+    most = std::max(1u, most);
+    std::map<int, KeygroupInstrument*> by_number;
+    std::map<const KeygroupInstrument*, std::vector<KeygroupTags>> own_layers; // before any merge
+    for (auto* instrument : instruments) {
+        if (!instrument) continue;
+        by_number.emplace(instrument->number, instrument);
+        own_layers.emplace(instrument, instrument->layers);
+    }
+    for (auto* head : instruments) {
+        if (!head) continue;
+        const auto targets = keygroup_simult_targets(*head);
+        if (targets.empty()) continue;
+        std::set<int> seen;
+        seen.insert(head->number);
+        std::vector<int> queue = targets;
+        unsigned total = unsigned(keygroup_layers(*head).size());
+        while (!queue.empty() && total < most) {
+            const int number = queue.front();
+            queue.erase(queue.begin());
+            if (!seen.insert(number).second) continue;
+            auto found = by_number.find(number);
+            if (found == by_number.end()) continue;
+            KeygroupInstrument view = *found->second; // its own layers, not a merge it picked up as a head
+            view.layers = own_layers[found->second];
+            for (const auto* layer : keygroup_layers(view)) {
+                if (total >= most) break;
+                head->layers.push_back(*layer);
+                ++total;
+            }
+            for (int more : keygroup_simult_targets(view)) queue.push_back(more);
+        }
+    }
+}
 
 double keygroup_seconds(double value) { return 0.001 * std::pow(100000.0, std::clamp(value, 0.0, 1.0)); }
 

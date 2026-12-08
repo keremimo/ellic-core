@@ -4840,6 +4840,50 @@ void drum_program_pads() {
     CHECK(one.gain == int16_t(std::lround(20 * std::log10(0.63) * 100)) && one.filter == PadFilter::Off); // wide open: off
 }
 
+// A kit's velocity layers over an .xpm instrument's four: the pads it plays with (SimultTarget1-4) as one
+// instrument, in order, a chain once round, up to sixteen layers (see also mpc_program.cpp read_program()).
+void drum_pad_simult() {
+    auto hit = [](const std::string& name, int low, int high) {
+        return KeygroupTags {{"Active", "True"}, {"SampleName", name}, {"VelStart", std::to_string(low)}, {"VelEnd", std::to_string(high)}};
+    };
+    auto pad = [&](int number, int first_slice, int first_velocity) {
+        KeygroupInstrument made;
+        made.number = number;
+        made.tags["ZonePlay"] = "1";
+        for (int n = 0; n < 4; ++n) made.layers.push_back(hit("s" + std::to_string(first_slice + n), first_velocity + n, first_velocity + n + 4));
+        return made;
+    };
+    KeygroupInstrument head = pad(2, 8, 84), middle = pad(66, 4, 40), last = pad(82, 0, 0);
+    head.tags["SimultTarget1"] = "66";
+    head.tags["SimultTarget2"] = "82";
+    middle.tags["SimultTarget1"] = "82"; // a chain: 2 -> 66 -> 82
+    std::vector<KeygroupInstrument*> pads {&head, &middle, &last};
+    CHECK(keygroup_simult_targets(head) == std::vector<int>({66, 82}) && keygroup_simult_targets(middle) == std::vector<int>({82}));
+    keygroup_merge_simult(pads);
+    CHECK(keygroup_layers(head).size() == 12 && keygroup_layers(middle).size() == 8 && keygroup_layers(last).size() == 4);
+    const char* order[12] = {"s8", "s9", "s10", "s11", "s4", "s5", "s6", "s7", "s0", "s1", "s2", "s3"};
+    const auto merged = keygroup_layers(head);
+    for (unsigned n = 0; n < 12; ++n) CHECK(keygroup_sample(*merged[n]) == std::string(order[n]) + ".WAV");
+    CHECK(merged[8]->at("VelStart") == "0" && merged[11]->at("VelEnd") == "7"); // the last pad's velocities come through
+
+    // A loop round two pads stops once each has played, and the most layers leaves the rest out.
+    KeygroupInstrument a = pad(1, 0, 0), b = pad(2, 4, 60);
+    a.tags["SimultTarget1"] = "2";
+    b.tags["SimultTarget1"] = "1";
+    std::vector<KeygroupInstrument*> loop {&a, &b};
+    keygroup_merge_simult(loop);
+    CHECK(keygroup_layers(a).size() == 8 && keygroup_layers(b).size() == 8);
+    std::vector<KeygroupInstrument> chain;
+    for (int n = 0; n < 5; ++n) {
+        chain.push_back(pad(n + 1, n * 4, n * 20));
+        if (n + 1 < 5) chain.back().tags["SimultTarget1"] = std::to_string(n + 2);
+    }
+    std::vector<KeygroupInstrument*> chain_pads;
+    for (auto& instrument : chain) chain_pads.push_back(&instrument);
+    keygroup_merge_simult(chain_pads);
+    CHECK(keygroup_layers(chain[0]).size() == 16);
+}
+
 // Laid out once and found again; chunks whole pages; the least lately played going first.
 void sample_cache() {
     namespace fs = std::filesystem;
@@ -13575,6 +13619,7 @@ static void* run_tests(void*) {
     exs_reader();
     kit_levels_octave();
     drum_program_pads();
+    drum_pad_simult();
     expansion_paths();
     sample_cache();
     stream_pager();

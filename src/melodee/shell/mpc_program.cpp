@@ -145,6 +145,17 @@ std::string parse_mpc_program(const std::string& whole, KeygroupProgram& program
     return {};
 }
 
+// Whether a program's region is the whole file, or one of the file's own slices. The MPC writes the last slice's
+// region on every layer of a pad (its SliceIndex names the one that layer plays), and its end may be the file's
+// last frame or one past it. A region of its own, inside the file, is none of these.
+static bool region_of_slices(double start, double end, uint64_t frames, const std::vector<FileSlice>& slices) {
+    const long long from = std::llround(start), to = std::llround(end);
+    if (from <= 0 && (to <= 0 || to + 1 >= (long long)frames)) return true;
+    for (const auto& slice : slices)
+        if (std::llabs(from - (long long)slice.start) <= 1 && std::llabs(to - (long long)slice.end) <= 1) return true;
+    return false;
+}
+
 // Issue 62: a layer that plays one slice of its file (an MPC 3 kit's samples chained in one WAV, its sliceIndex):
 // its region that slice, from the file's own slices, unless the program gives one inside the file. The same read
 // resolves a program's XML layers and an MPC project's pads, whose layers may name a slice the same way.
@@ -169,8 +180,7 @@ static void slice_instruments(const std::string& path, const std::vector<Keygrou
             const auto& [slices, frames] = known->second;
             if (size_t(n) >= slices.size() || slices[size_t(n)].end <= slices[size_t(n)].start) continue;
             const double start = std::atof(layer["SliceStart"].c_str()), end = std::atof(layer["SliceEnd"].c_str());
-            const bool whole = start <= 0 && (end <= 0 || end + 1 >= double(frames)); // the program's region: the whole file
-            if (!whole) continue;
+            if (!region_of_slices(start, end, frames, slices)) continue; // a region of its own inside the file
             layer["SliceStart"] = std::to_string(double(slices[size_t(n)].start));
             layer["SliceEnd"] = std::to_string(double(slices[size_t(n)].end));
         }
@@ -183,6 +193,16 @@ void resolve_program_slices(const std::string& path, KeygroupProgram& program) {
     slice_instruments(path, instruments);
 }
 
+// A drum kit's pads that play together (SimultTarget chains) as one instrument: its four-layer pads are the
+// four layers an .xpm gives each instrument, so a kit's more velocity layers go on the pad that starts the chain.
+static void merge_program_pads(KeygroupProgram& program) {
+    if (program.type != "Drum") return;
+    std::vector<KeygroupInstrument*> instruments;
+    instruments.reserve(program.instruments.size());
+    for (auto& instrument : program.instruments) instruments.push_back(&instrument);
+    keygroup_merge_simult(instruments);
+}
+
 static void slice_layers(const std::string& path, std::map<std::string, KeygroupInstrument>& pads) {
     std::vector<KeygroupInstrument*> instruments;
     instruments.reserve(pads.size());
@@ -193,11 +213,17 @@ static void slice_layers(const std::string& path, std::map<std::string, Keygroup
 std::string read_program(const std::string& path, const std::string& bytes, KeygroupProgram& program) {
     if (bytes.size() >= 2 && uint8_t(bytes[0]) == 0x1f && uint8_t(bytes[1]) == 0x8b) { // the MPC 3's: gzip around JSON
         auto error = read_mpc_json_program(std::vector<uint8_t>(bytes.begin(), bytes.end()), path, program);
-        if (error.empty()) resolve_program_slices(path, program);
+        if (error.empty()) {
+            merge_program_pads(program); // a kit's linked pads as one instrument, before their slices are resolved
+            resolve_program_slices(path, program);
+        }
         return error;
     }
     auto error = parse_mpc_program(bytes, program);
-    if (error.empty()) resolve_program_slices(path, program); // XML .xpm: its layers may name their slice the same way
+    if (error.empty()) { // XML .xpm: its layers may name their slice the same way
+        merge_program_pads(program);
+        resolve_program_slices(path, program);
+    }
     return error;
 }
 
@@ -359,6 +385,10 @@ std::map<std::string, KeygroupInstrument> program_pads(const std::string& file, 
     if (!read_bytes(file, bytes, most_text)) { error = "cannot read it"; return {}; }
     if (lowered(fs::path(file).extension().string()) == ".xpj") {
         pads = mpc_project_pads(std::vector<uint8_t>(bytes.begin(), bytes.end()), file);
+        // A project's pads are numbered within their track ("<track>.<pad>"): merge each track's on its own.
+        std::map<std::string, std::vector<KeygroupInstrument*>> by_track;
+        for (auto& entry : pads) by_track[entry.first.substr(0, entry.first.find('.'))].push_back(&entry.second);
+        for (auto& entry : by_track) keygroup_merge_simult(entry.second);
         slice_layers(file, pads); // a project pad's layers may name their slice as a program's do
     } else {
         KeygroupProgram program;
