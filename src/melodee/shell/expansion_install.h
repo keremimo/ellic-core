@@ -8,7 +8,8 @@
 // Expansion.xml) installed onto the card, a file a pass so the service thread
 // keeps answering: into Samples/Expansions/<its title>, where the browser
 // then lists its programs as it lists any folder's. A file already there at
-// its size is kept, so a second install only finishes what the first left.
+// its size and CRC-32 is kept, so a second install only finishes what the
+// first left, and an updated pack's changed files go out again.
 namespace melodee {
 
 // A zip entry's name as a path inside the expansion's folder: forward slashes,
