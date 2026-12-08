@@ -72,6 +72,37 @@ SamplerEngine::Voice& SamplerEngine::free_voice() {
 void SamplerEngine::end_stream(Voice& v) {
     if (v.stream >= 0 && pager) pager->close(v.stream);
     v.stream = -1;
+    if (v.waits && pager) pager->stop_waiting();
+    if (v.gives && pager) pager->freed();
+    v.waits = nullptr;
+    v.gives = false;
+}
+
+// With every stream taken (StreamPager::stream_count, all tracks together), a voice that got none plays its held
+// start and waits. At each block's start it takes a stream that came free; and while voices wait anywhere, this
+// engine's oldest voice already let go (its release) fades out, as a choke does, and its stream goes to them.
+void SamplerEngine::share_streams() {
+    if (!pager || pager->waiters() <= 0) return;
+    for (auto& v : voices) {
+        if (!v.waits || v.pad < 0) continue;
+        const uint32_t at = uint32_t(std::max(0.0, v.stretch ? v.place : v.position));
+        const uint32_t safe = v.head_end > at ? v.head_end - at : 0; // what is held from here on
+        const int stream = pager->open(*v.waits, at, false, float(std::max(v.advance, v.step)), safe);
+        if (stream < 0) break; // none free yet
+        pager->stop_waiting();
+        v.waits = nullptr;
+        v.stream = stream;
+        v.capped = false;
+    }
+    while (pager->claim()) {
+        Voice* oldest = nullptr;
+        for (auto& v : voices)
+            if (v.pad >= 0 && v.stream >= 0 && !v.choked && v.env.stage == dsp::Envelope::Stage::Release && (!oldest || v.age < oldest->age))
+                oldest = &v;
+        if (!oldest) { pager->unclaim(); break; }
+        oldest->choked = true;
+        oldest->gives = true;
+    }
 }
 
 void SamplerEngine::start(Voice& v, const PadSound& sound, int pad, int velocity, int semitones, int cutoff, int trigger,
@@ -144,6 +175,7 @@ void SamplerEngine::start(Voice& v, const PadSound& sound, int pad, int velocity
             if (v.reverse && part) { v.pad = -1; return; }
             v.capped = true;
             v.head_end = v.reverse ? (v.end > stream_chunk ? v.end - stream_chunk : 0) : std::min(v.start + stream_chunk, v.end);
+            if (!v.reverse) { v.waits = part ? part : streamed; pager->wait(); } // share_streams() may find it one
         }
     }
 }
@@ -1845,6 +1877,7 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
     edge_step = (1.0f / 64) * dsp::model_frames();
     played_frames += frames;
     glide_setup();
+    share_streams();
     retune_voices();
     // Portamento: each sliding voice a block nearer its key (its usual 8 ms glide smooths the steps between blocks).
     for (auto& v : voices) {
@@ -2032,7 +2065,7 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
             bool done = own_chain ? rung || l.quiet >= uint32_t(lane_quiet_seconds * dsp::sample_rate()) : !l.fed;
             if (done) l.pad = -1;
         }
-    for (auto& v : voices) if (v.stream >= 0 && v.pad < 0) end_stream(v); // what ended this block lets its stream go
+    for (auto& v : voices) if (v.pad < 0 && (v.stream >= 0 || v.waits || v.gives)) end_stream(v); // what ended this block lets its stream go
     if (!filtered) return;
     float* io[2] {left, right};
     for (unsigned side = 0; side < 2; ++side)

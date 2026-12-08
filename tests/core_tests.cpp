@@ -6132,6 +6132,40 @@ void sampler_zones() {
         for (auto x : out) CHECK(std::isfinite(x));
         CHECK(zone_rms(out, 1000, stream_chunk - 1000) > 0.2 && !r.engine->sounding());
     }
+    // Every stream taken: a voice on another track already let go gives its stream to the new note, which plays on
+    // past what is held; one still held keeps its stream, and the new note ends after its held start as before.
+    for (bool released : {true, false}) {
+        ZoneRig older, newer; // two tracks on one pager
+        older.part(zone_tone(441, 0.5f, stream_chunk * 6)); older.zone(0); older.pad.release = 90; older.build(PadPlay::Gate);
+        newer.part(zone_tone(441, 0.5f, stream_chunk * 6)); newer.zone(0); newer.build(PadPlay::Gate);
+        StreamPager full(logged_pin);
+        for (unsigned n = 0; n + 1 < StreamPager::stream_count; ++n) CHECK(full.open(older.multi->parts[0], 0, false, 1.0f) >= 0);
+        older.engine->set_pager(&full); newer.engine->set_pager(&full);
+        older.key(0); // the last stream
+        while (full.pump()) {}
+        older.run(1280);
+        if (released) older.off(0);
+        older.run(128);
+        CHECK(older.engine->sounding());
+        newer.key(0); // none free: it waits
+        CHECK(full.waiters() == 1);
+        std::vector<float> out;
+        for (unsigned n = 0; n < stream_chunk * 3 / 128; ++n) {
+            auto x = newer.run(128);
+            out.insert(out.end(), x.begin(), x.end());
+            older.run(128);
+            while (full.pump()) {}
+        }
+        CHECK(zone_rms(out, 1000, stream_chunk - 1000) > 0.2);
+        if (released) {
+            CHECK(zone_rms(out, stream_chunk + 1000, stream_chunk * 3) > 0.2 && newer.engine->sounding());
+            CHECK(!older.engine->sounding() && full.waiters() == 0 && full.underruns() == 0);
+        } else {
+            CHECK(zone_rms(out, stream_chunk + 1000, stream_chunk * 3) == 0.0 && !newer.engine->sounding());
+            CHECK(older.engine->sounding() && full.waiters() == 0);
+        }
+        CHECK(!full.claim()); // nothing owed
+    }
 }
 
 // A note's pitch: a chord on one pad, kept through steps and files, older files reading as before.

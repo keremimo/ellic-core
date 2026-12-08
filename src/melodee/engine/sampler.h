@@ -296,6 +296,8 @@ private:
         bool zone = false, loop_held = false, capped = false, starved = false, played = false;
         int key = 0, semis = 0, stream = -1;
         uint32_t off_by = 0, loop_hi = 0, head_end = 0;
+        ZonePart* waits = nullptr;          // no stream was free: the part it opens one of when one is
+        bool gives = false;                 // let go so a waiting voice gets its stream
         float duck = 1, duck_to = 1;        // a gap's short fades
         uint32_t wait = 0;                  // Offset: frames before it starts
         float tail = 0, filter_tail = 0;    // Decay from the end: frames of output it fades (and the filter closes) over
@@ -377,6 +379,7 @@ private:
     Multisample* multi_of(const PadSound& sound) const;
     uint32_t model_frames(uint16_t slot) const; // sample slot `slot`'s length as the project counts it (44.1 kHz); 0 unknown
     void end_stream(Voice& v);
+    void share_streams(); // a block's start: waiting voices take free streams, released ones give theirs
     void stream_from(Voice& v);   // a long sample's voice moved: its stream again from there
     void follow_stream(Voice& v); // and after its block: where it reads, or round its loop
     void came_round(Voice& v);          // a zone's loop went back to its start
