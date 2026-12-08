@@ -60,6 +60,7 @@
 #include "melodee/engine/stock_pad.h"
 #include "melodee/engine/stock_comp.h"
 #include "melodee/engine/stock_pad_fx.h"
+#include "melodee/engine/stock_spring_ir.h"
 #include "melodee/shell/mpc_effect_state.h"
 #include "melodee/shell/stock_vst2.h"
 #include "melodee/model/mod_matrix.h"
@@ -12934,12 +12935,28 @@ void stock_knob_air() {
         for (size_t i = 0; i < l2.size(); i += 100) a.process(&l2[i], &r2[i], unsigned(std::min<size_t>(100, l2.size() - i)));
         CHECK(l2 == l && r2 == r);
     }
-    { // Spring Reverb at RevTime 0.5, Diffusion 0.63, Width 0.13, Mix 0.76 (Air::H3M::SpringReverb run on the Mac)
+    { // Spring Reverb at RevTime 0.5, Diffusion 0.63, Width 0.13, Mix 0.76 (Air::H3M::SpringReverb run on the Mac). The
+      // spring's responses come from the stock app (STOCK_APP, else the MPC's path); with none, no spring: the dry part.
+        int taps = 0;
+        CHECK(!stock::load_spring_ir("/nonexistent/MPC Sample") && !stock::spring_ir_loaded() && !stock::spring_ir(true, taps) && taps == 0);
+        const char* app = std::getenv("STOCK_APP");
+        const bool have = stock::load_spring_ir(app ? app : stock::stock_app_path);
+        if (!have) {
+            stock::SpringReverb dry; dry.prepare(44100);
+            for (auto [n, v] : {std::pair<unsigned, float>{1, 0.5f}, {3, 0.63f}, {4, 0.13f}, {5, 0.76f}}) dry.set(n, v);
+            impulse(l, r);
+            for (size_t i = 0; i < l.size(); i += 64) dry.process(&l[i], &r[i], 64, true);
+            float wet = 0;
+            for (size_t i = 2; i < l.size(); ++i) if (i != 1000 && i != 1001) wet = std::max({wet, std::fabs(l[i]), std::fabs(r[i])});
+            CHECK(l[0] == 0.7497622966766357f && wet < 1e-5f);
+            std::puts("stock_knob_air: no stock app (STOCK_APP), Spring Reverb's spring not checked");
+        }
+        CHECK(!have || (stock::spring_ir(true, taps) && taps == 266 && stock::spring_ir(false, taps) && taps == 244));
         stock::SpringReverb sp; sp.prepare(44100);
         for (auto [n, v] : {std::pair<unsigned, float>{1, 0.5f}, {3, 0.63f}, {4, 0.13f}, {5, 0.76f}}) sp.set(n, v);
         impulse(l, r);
         for (size_t i = 0; i < l.size(); i += 64) sp.process(&l[i], &r[i], 64, true);
-        CHECK(l[0] == 0.7497622966766357f && r[1000] == 0.28908130526542664f && l[114] == -0.00010683623986551538f &&
+        if (have) CHECK(l[0] == 0.7497622966766357f && r[1000] == 0.28908130526542664f && l[114] == -0.00010683623986551538f &&
               l[115] == -0.0002430090244160965f && l[2000] == -0.0011823037639260292f && r[3000] == 0.0011247362708672881f &&
               l[4095] == 0.0005710780387744308f);
     }
