@@ -1547,11 +1547,14 @@ void EngineHost::set_audio(unsigned t, AudioPack* pack) {
 }
 
 // On a tick of an audio track's pattern (`at` ticks into it): its take where the pattern is. An armed take starts
-// where the pattern comes round and ends where it comes round again: one pass, whatever plays it.
+// where the pattern comes round and ends where it comes round again: one pass, whatever plays it. It ends too where
+// the pattern goes back without reaching its top: made shorter under the playhead (a Free take closed at the bar
+// line it just passed, D13-B) or a jump back.
 void EngineHost::audio_tick(unsigned t, Slot& slot, uint32_t at) {
-    if (at == 0 && int(t) == audio_track.load(std::memory_order_relaxed)) {
-        if (audio_in.cued()) { audio_in.begin(block_at); audio_pattern.store(int(slot.pattern), std::memory_order_relaxed); }
-        else if (audio_in.running()) { audio_in.finish(block_at); audio_track.store(-1, std::memory_order_relaxed); }
+    if (int(t) == audio_track.load(std::memory_order_relaxed)) {
+        const bool round = at == 0 || (slot.audio_last != UINT32_MAX && at < slot.audio_last);
+        if (at == 0 && audio_in.cued()) { audio_in.begin(block_at); audio_pattern.store(int(slot.pattern), std::memory_order_relaxed); }
+        else if (round && audio_in.running()) { audio_in.finish(block_at); audio_track.store(-1, std::memory_order_relaxed); }
     }
     const bool jumped = slot.audio_last == UINT32_MAX || at != slot.audio_last + 1;
     slot.audio_last = at;

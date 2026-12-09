@@ -243,6 +243,17 @@ public:
     // <dir>/Loop N.wav for the loops in `mask` (the others' files go), or read back into the Looper.
     struct LoopCommit { uint16_t slot = 0; uint8_t loop = 0; };
     bool commit_loop(const LoopCommit& job) { return commits.push(job); }
+    // D13-A, COMMIT into an audio track's pattern: a commit to `copy_slot` copies the loop's frames (at the loop's own
+    // rate) for the MIDI thread, which takes them with loop_copied() and has them written as a take. `error`: none.
+    static constexpr uint16_t copy_slot = 0xffff;
+    struct LoopCopy { uint8_t loop = 0; unsigned rate = 44100; std::vector<float> left, right; std::string error; };
+    bool loop_copied(LoopCopy& out) {
+        std::lock_guard<std::mutex> held(loop_lock);
+        if (loop_copies.empty()) return false;
+        out = std::move(loop_copies.front());
+        loop_copies.pop_front();
+        return true;
+    }
     struct LoopFiles { bool save = true; std::string dir; uint8_t mask = 0; std::array<LoopTrack, loop_tracks> loops {}; };
     void loop_files(LoopFiles job);
     bool loops_busy() const; // loop files still being written (leaving waits)
@@ -458,6 +469,7 @@ private:
     struct Waiting { bool on = false; LoopCommit job; unsigned passes = 0; };
     Waiting committing;
     mutable std::mutex loop_lock;
+    std::deque<LoopCopy> loop_copies; // D13-A: copied for the MIDI thread (under loop_lock)
     std::vector<LoopFiles> loop_jobs;
     LoopFiles loop_job;
     bool loop_job_on = false;
