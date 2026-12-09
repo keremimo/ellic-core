@@ -58,7 +58,7 @@ const EngineInfo& engine_info(EngineKind kind) {
         p[PressureOut] = {"PRESSURE", 0, 2, PressurePoly, Format::Choice, pressure_outs};
         p[Bend] = {"BEND", -64, 63, 0, Format::Number, nullptr};
         p[Delay] = {"DELAY", -50, 50, 0, Format::Ms, nullptr};
-        p[AudioIn] = {"INPUT", 0, AudioCount - 1, AudioNone, Format::Choice, audio_ins};
+        p[AudioIn] = {"SOURCE", 0, AudioCount - 1, AudioNone, Format::Choice, audio_ins}; // the socket, as Record's and an audio track's SOURCE
         p[AudioMonitor] = {"MONITOR", 0, 1, 1, Format::Switch, nullptr};
         p[AudioLevel] = {"LEVEL", 0, 127, 100, Format::Level, nullptr};
         p[SysexOnLoad] = {"ON LOAD", 0, 1, 0, Format::Switch, nullptr};
@@ -274,6 +274,7 @@ Shown show(const ParamInfo& p, int v) {
     case Format::Program: return {v ? std::to_string(v) : "Off", ""};
     case Format::CcNumber: return {std::to_string(v), ""};
     case Format::Sweep: return {v == 0 ? std::string("Off") : (v < 0 ? "LP " : "HP ") + std::to_string(std::abs(v)), ""};
+    case Format::Ratio: return {std::to_string(v) + ":1", ""};
     case Format::MidiSlot: {
         using namespace midi_track;
         switch (slot_kind(v)) {

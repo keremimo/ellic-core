@@ -33,6 +33,7 @@ enum class Format : uint8_t {
     CcNumber,  // a MIDI controller number 0..127, "CC 74"
     MidiSlot,  // a MIDI track's slot address (engine/midi_engine.h): "CC 74", "CC14 1", "BEND", "PRESS", "NRPN 12"; -1 none
     Sweep,     // -100..100, a DJ filter: "LP 40" to the left, "HP 25" to the right, "Off" in the middle (engine/macros.h)
+    Ratio,     // a compressor's ratio, "4:1", as the mixer strip's COMP writes it
 };
 
 struct ParamInfo {

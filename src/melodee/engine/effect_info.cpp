@@ -4,7 +4,8 @@
 
 namespace melodee {
 namespace {
-const char* const filter_types[] {"Low pass", "Band pass", "High pass"};
+// One 2-pole state-variable filter: its types named as a pad's and the kit filter's (model/sampler.h PadFilter).
+const char* const filter_types[] {"LPF2", "BPF2", "HPF2"};
 const char* const tremolo_shapes[] {"Sine", "Square"};
 // SYNC on the delays (roadmap P4): Off (TIME in ms), else a note value of the song's clock (delay_sync_quarters()).
 const char* const delay_syncs[] {"Off", "1/32", "1/16T", "1/16", "1/16D", "1/8T", "1/8", "1/8D", "1/4T", "1/4", "1/4D", "1/2", "1/2D", "1/1"};
@@ -67,7 +68,7 @@ const EffectInfo effects[] {
     {K::Formant, "Formant", F::Tone, true, {P("VOWEL", 0, 100, 0), P("RESO", 0, 100, 60), P("SHIFT", -12, 12, 0, Format::Semitones), mix(100), none, none}, {30, 70, 40, 20, 60, 30, 20, 50, 25, 15, 10}},
     {K::Width, "Width", F::Tone, true, {P("WIDTH", 0, 200, 140), none, none, none, none, none},
      {30, 48, 66, 84, 84, 66, 48, 30, 48, 66, 84}},
-    {K::Compressor, "Compressor", F::Dynamics, true, {P("THRESH", -40, 0, -18, Format::Number), P("RATIO", 1, 20, 4, Format::Number), P("MAKEUP", 0, 24, 6, Format::Number), P("ATTACK", 0, 100, 20, Format::Time), P("RELEASE", 0, 100, 45, Format::Time), mix(100)},
+    {K::Compressor, "Compressor", F::Dynamics, true, {P("THRESH", -40, 0, -18, Format::Number), P("RATIO", 1, 20, 4, Format::Ratio), P("MAKEUP", 0, 24, 6, Format::Number), P("ATTACK", 0, 100, 20, Format::Time), P("RELEASE", 0, 100, 45, Format::Time), mix(100)},
      {96, 70, 60, 58, 58, 58, 58, 58, 58, 58, 58}},
     {K::Gate, "Gate", F::Dynamics, true, {P("THRESH", -80, 0, -40, Format::Number), P("RELEASE", 0, 100, 30, Format::Time), none, none, none, none},
      {90, 70, 50, 0, 0, 0, 90, 70, 50, 0, 0}},
