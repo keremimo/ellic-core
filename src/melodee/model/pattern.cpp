@@ -380,10 +380,10 @@ Pattern feel_pattern(const Pattern& p) {
     for (auto e : p.events) {
         if (e.tick >= p.lane_length(e.key)) continue; // hidden past the pattern's end, or its kit lane's own
         double t = e.tick;
-        if (f.strength) { // toward the nearest step of Q, the second of each pair late by the swing
-            double step = std::floor(t / q + 0.5), target = step * q + (std::fmod(step, 2.0) == 1.0 ? late : 0.0);
-            t += (target - t) * f.strength / 100.0;
-        }
+        const double step = std::floor(t / q + 0.5);
+        const bool second = std::fmod(step, 2.0) == 1.0; // nearest the second step of a pair: late by the swing
+        if (f.strength) t += (step * q - t) * f.strength / 100.0; // toward the nearest step of Q
+        if (second) t += grid ? late * f.strength / 100.0 : late; // a feel grid (RT Swing): the swing with the strength
         double velocity = e.velocity;
         if (steps && f.groove_amount) { // the groove's step nearest the note as written
             unsigned at = unsigned(std::floor(double(e.tick) / std::max<uint16_t>(f.groove_step, 1) + 0.5)) % steps;

@@ -187,7 +187,10 @@ struct EuclidLane {
 // plays feel_pattern() of the pattern; the pages and the file keep the notes as written.
 struct Feel {
     uint8_t strength = 0;          // 0..100: notes drawn that far toward the nearest step of the pattern's Q
-    uint8_t swing = 50;            // 50..75: with strength, every second step of a straight Q that late, as Time Correct swings
+    // 50..75: the pattern's swing (Patterns K3, Time Correct K3): every note nearest a second step of a straight Q that
+    // much of a step late, at any strength. With a feel grid set (feel_grid(), sample-purist's RT Swing) it is heard
+    // only with strength, scaled by it (the stock app's RT Swing).
+    uint8_t swing = 50;
     uint8_t humanize = 0;          // 0..100: each note early or late, up to a quarter of a step of Q (fixed per note)
     uint8_t humanize_velocity = 0; // 0..100: each note softer or harder, up to 20
     // A groove taken from another pattern (groove_of()): how far each of its steps falls off the grid and how hard it
@@ -197,7 +200,7 @@ struct Feel {
     uint16_t groove_step = sixteenth_ticks;
     std::vector<int16_t> groove_offsets; // ticks, within half a step
     std::vector<uint8_t> groove_levels;  // percent, 25..175
-    bool plain() const { return !strength && !humanize && !humanize_velocity && (groove_offsets.empty() || !groove_amount); }
+    bool plain() const { return !strength && swing <= 50 && !humanize && !humanize_velocity && (groove_offsets.empty() || !groove_amount); }
     bool operator==(const Feel& o) const {
         return strength == o.strength && swing == o.swing && humanize == o.humanize && humanize_velocity == o.humanize_velocity &&
                groove_from == o.groove_from && groove_amount == o.groove_amount && groove_step == o.groove_step &&
