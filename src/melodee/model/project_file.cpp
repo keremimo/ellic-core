@@ -1080,7 +1080,10 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
     }
     for (unsigned e = 0; e < max_plugins; ++e) { // the plug-ins: the entry, its path, its state as it saved itself
         const auto& ref = project.plugins[e];
-        if (!ref.used()) continue;
+        // Only one something plays, or the one the Knob FX insert keeps for a VST2: a removed effect's entry (kept
+        // while the project is open, for undo) is not written, and does not come back with the file.
+        const bool kept = plugin_used_by(project, e) || (project.stock_knob.on && project.stock_knob.plugin == e);
+        if (!ref.used() || !kept) continue;
         at = w.begin("PLUG");
         size_t length = std::strlen(ref.path);
         w.u8(e); w.u16(unsigned(length));

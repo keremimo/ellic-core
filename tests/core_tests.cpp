@@ -6407,6 +6407,18 @@ void plugins() {
         CHECK(std::string(copy->plugins[5].preset) == "Leads/Acid Line" && copy->plugins[7].preset[0] == 0);
         copy->tracks[2].engine = EngineKind::Midi; // the entry stays in the table but nothing plays it
         CHECK(!plugin_used_by(*copy, 5));
+        // Saved again, an entry nothing plays is left out (a removed plug-in effect, a track turned to MIDI: its
+        // entry stays for undo while the project is open, not in the file). The Knob FX insert's entry stays.
+        copy->master.slots[0] = {};
+        copy->stock_knob.on = true; copy->stock_knob.fx = 9; copy->stock_knob.plugin = 7; // an LP Filter now: kept for a VST2 later
+        copy->buses[0].fx.slots[0] = {};
+        auto again = save_project(*copy, *copy_bank, &read);
+        auto third = std::make_unique<Project>();
+        auto third_bank = std::make_unique<PatternBank>();
+        std::array<std::vector<uint8_t>, max_plugins> read_again;
+        CHECK(load_project(again, *third, *third_bank, nullptr, &read_again).empty());
+        CHECK(!third->plugins[5].used() && !third->plugins[9].used() && read_again[5].empty());
+        CHECK(std::string(third->plugins[7].path) == "/media/card/Plugins/lsp-plugins.vst3" && third->stock_knob.plugin == 7);
     }
     // The host: a PLUGIN track with no plug-in yet is silent; once offered, notes reach it and it is heard; a
     // plug-in effect on the track's chain works on what the track plays; a new offer hands the old one back.
