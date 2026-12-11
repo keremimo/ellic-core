@@ -491,6 +491,17 @@ inline Slices auto_chop(const AutoRead& read, unsigned want, uint32_t from, uint
         const unsigned count = unsigned(w.size()) + 1, off = count > want ? count - want : want - count;
         if (off < gap) { gap = off; best = &w; }
     }
+    // Never more slices than asked: a region whose beats are no power of two (20 beats: 5, 10 or 20 slices) takes the
+    // coarsest way with enough cuts, kept on its beats and thinned evenly to want - 1 cuts (issue 104: 8 gave 10).
+    std::vector<uint32_t> thinned;
+    if (best && want > 0 && best->size() + 1 > want) {
+        const std::vector<uint32_t>* source = best;
+        for (const auto& w : ways)
+            if (w.size() + 1 >= want && w.size() < source->size()) source = &w;
+        const size_t n = source->size();
+        for (size_t j = 1; j < want; ++j) thinned.push_back((*source)[j * (n + 1) / want - 1]);
+        best = &thinned;
+    }
     Slices s;
     s.whole(from, to == frames ? 0 : to);
     if (!best) return s;

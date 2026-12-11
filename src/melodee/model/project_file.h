@@ -39,8 +39,19 @@ struct BankFile {
     unsigned used() const;                        // pads with a sound
 };
 std::vector<uint8_t> save_bank(const BankFile& bank);
-bool load_bank(const std::vector<uint8_t>& data, BankFile& out); // false: not a bank file, or damaged
+bool load_bank(const std::vector<uint8_t>& data, BankFile& out); // false: not a bank file, or damaged; several banks: the first
 // Bank `bank` (0-7, A-H) of track `track`'s kit as a bank file named `name`.
 BankFile bank_of(const Project& project, unsigned track, unsigned bank, const char* name);
+// Several banks of a kit in one bank file, each with the kit's bank (0-7, A-H) it was saved from. A build from
+// before reads the first of them, as a one-bank file.
+struct BankSet {
+    char name[name_length] {};
+    struct Entry { uint8_t from = 0; BankFile bank; };
+    std::vector<Entry> banks;                    // in the kit's order, at most sampler_banks
+};
+std::vector<uint8_t> save_banks(const BankSet& set);
+bool load_banks(const std::vector<uint8_t>& data, BankSet& out); // a one-bank file: one entry, from bank A when it does not say
+// The banks of track `track`'s kit whose bits are set in `banks` (bit 0 bank A), the empty ones left out.
+BankSet banks_of(const Project& project, unsigned track, uint8_t banks, const char* name);
 
 } // namespace melodee

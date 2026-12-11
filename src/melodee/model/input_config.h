@@ -103,7 +103,7 @@ struct InputConfig {
 enum class RecallGrab : uint8_t {
     LastPhrase, // after the last quiet gap of recall_gap, to the last sound
     FirstSound, // from the first sound in the ring
-    Whole,      // the whole 25 s, untouched
+    Whole,      // the whole ring (Recall length), untouched
     Count
 };
 enum class AutoEnd : uint8_t {
@@ -113,7 +113,7 @@ enum class AutoEnd : uint8_t {
     Count
 };
 inline const char* recall_grab_name(RecallGrab g) {
-    static const char* const names[] {"Last Phrase", "First Sound", "Whole 25 s"};
+    static const char* const names[] {"Last Phrase", "First Sound", "Whole"};
     return names[unsigned(g) % unsigned(RecallGrab::Count)];
 }
 inline const char* auto_end_name(AutoEnd a) {
@@ -122,7 +122,10 @@ inline const char* auto_end_name(AutoEnd a) {
 }
 
 struct SamplingPrefs {
-    static constexpr unsigned gap_count = 4, end_count = 4, silence_count = 3;
+    static constexpr unsigned gap_count = 4, end_count = 4, silence_count = 3, length_count = 4;
+    // Recall length: how far back Audio Recall's ring reaches (engine/recall_ring.h). A minute of stereo float takes
+    // 21 MB at 44.1 kHz and 46 MB at 96 kHz.
+    static constexpr uint32_t recall_lengths[length_count] {25, 60, 120, 240};
     static constexpr float gap_seconds[gap_count] {0.5f, 1.0f, 2.0f, 4.0f};
     static constexpr float end_seconds[end_count] {0.5f, 1.0f, 1.5f, 3.0f};
     static constexpr int silence_dbs[silence_count] {-48, -60, -72};
@@ -132,6 +135,8 @@ struct SamplingPrefs {
     AutoEnd auto_end = AutoEnd::Internal;
     uint8_t end_after = 2;      // end_seconds: 1.5 s
     uint8_t silence = 1;        // silence_dbs: -60 dB
+    uint8_t length = 0;         // recall_lengths: 25 s
+    uint32_t recall_seconds() const { return recall_lengths[length % length_count]; }
     // Whether a Free take from `source` ends on its own.
     bool auto_ends(InputSource source) const {
         return auto_end == AutoEnd::All || (auto_end == AutoEnd::Internal && internal_source(source));
@@ -150,6 +155,7 @@ struct SamplingPrefs {
         gap = uint8_t(std::min<unsigned>(gap, gap_count - 1));
         end_after = uint8_t(std::min<unsigned>(end_after, end_count - 1));
         silence = uint8_t(std::min<unsigned>(silence, silence_count - 1));
+        length = uint8_t(std::min<unsigned>(length, length_count - 1));
     }
 };
 

@@ -56,7 +56,7 @@ bool read_frames(const ZonePart& part, uint32_t from, uint32_t frames, float* le
 
 class StreamPager {
 public:
-    static constexpr unsigned stream_count = 96;
+    static constexpr unsigned stream_count = 256;
     using Pin = bool (*)(const void* address, size_t bytes, bool lock);
     explicit StreamPager(Pin pin = nullptr);
     ~StreamPager();
@@ -81,6 +81,21 @@ public:
     void close(int stream);
     void block();                             // closes the queue had no room for
     void underrun() { under.fetch_add(1, std::memory_order_relaxed); }
+    // With every stream taken, a voice that got none plays its held start and waits for one (wait(), stop_waiting()
+    // once it has one or ends); an engine lets go of a released voice for it while claim() says one more is wanted,
+    // and calls freed() once that voice's stream is closed (or unclaim() when it had none to give). Audio thread or
+    // its render workers, any track's.
+    void wait() { waiting.fetch_add(1, std::memory_order_relaxed); }
+    void stop_waiting() { waiting.fetch_sub(1, std::memory_order_relaxed); }
+    bool claim() {
+        int f = freeing.load(std::memory_order_relaxed);
+        while (f < waiting.load(std::memory_order_relaxed))
+            if (freeing.compare_exchange_weak(f, f + 1, std::memory_order_relaxed)) return true;
+        return false;
+    }
+    void freed() { freeing.fetch_sub(1, std::memory_order_relaxed); }
+    void unclaim() { freed(); }
+    int waiters() const { return waiting.load(std::memory_order_relaxed); }
 
     // Before a part's mapping goes (any thread but audio and the pager's):
     // returns once the pager has seen everything the audio thread sent.
@@ -141,6 +156,7 @@ private:
         ~Sending() { flag.clear(std::memory_order_release); }
     };
     std::atomic<unsigned> under {0};
+    std::atomic<int> waiting {0}, freeing {0};
     std::atomic<uint64_t> flush_asked {0}, flush_done {0};
     std::atomic<bool> running {false};
     std::thread thread;

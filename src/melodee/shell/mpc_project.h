@@ -27,12 +27,55 @@ struct MpcImport {
     // The song (model/song_steps.h): its steps laid out in Song, steps left out (a sequence not in the file, or past
     // Song's room), and other songs with steps (Song holds one: the first).
     unsigned song_steps = 0, steps_left_out = 0, songs_left_out = 0;
+    // Purist's Knob FX (phase 9): a card VST2 effect's state as the file keeps it (JUCE's fxb), for its entry in
+    // Project::plugins to open with.
+    std::vector<std::pair<unsigned, std::vector<uint8_t>>> plugin_states;
 };
 
-bool is_mpc_project(const std::string& path);
+// Where each part of a Melodee project read from an MPC project sits in the file, for writing changes back into it
+// (shell/mpc_project_save.h). Indices into the file's arrays; -1 where the part came from nowhere in it.
+struct MpcProjectMap {
+    static constexpr unsigned pads = 128;
+    struct Pad {
+        int16_t instrument = -1, layer = -1; // data.tracks[json].program.drum.instruments[instrument].layersv[layer]
+        double to_model = 1;                 // the layer's sliceInfo frames times this are the pad's frames
+        bool layered = false;                // more than one layer: Melodee plays it as an instrument, its region its zones'
+        // A pad with no sample, read with stock_steps: the values its instrument holds (sample no_sample), which a sample
+        // put on it starts from in the stock app, and which SAVE compares it with.
+        bool has_empty = false;
+        PadSound empty {};
+    };
+    struct Track {
+        int16_t json = -1;   // data.tracks[json]
+        bool kit = false;    // a Drum track read as a kit: its pads and notes are written back
+        std::string name;    // its clips' key in each sequence's trackClipMaps
+        std::array<Pad, pads> pad {};
+        std::array<int16_t, pads> note; // each pad's note (padNoteMap), -1 none
+        Track() { note.fill(-1); }
+    };
+    std::array<Track, track_count> tracks {};
+    std::array<int16_t, pattern_count> sequence; // the data.sequences entry holding pattern n, -1 none
+    bool slices_relative = false;                // notes' Sample Slice modifiers are offsets (Relative)
+    MpcProjectMap() { sequence.fill(-1); }
+};
 
-// Empty on success. A file of 10 MB of JSON takes a while: never on the MIDI or audio thread.
-std::string import_mpc_project(const std::vector<uint8_t>& file, const std::string& path, Project& project, PatternBank& patterns, MpcImport& report);
+// An .xpj sequence's tempo change: a seqEventList event of type 0 whose automation has this parameter, its value the
+// BPM as (BPM - 20) / 979 in a float (the stock app's Song export writes one at each step's start).
+constexpr int mpc_tempo_parameter = 40962;
+
+bool is_mpc_project(const std::string& path);
+// An MPC file's text (an .xpj, .xty: gzip, or plain), and text as the gzip the MPC writes. Read and written whole:
+// never on the MIDI or audio thread.
+std::string mpc_file_text(const std::vector<uint8_t>& file);
+std::vector<uint8_t> mpc_file_bytes(const std::string& text);
+
+// Empty on success. A file of 10 MB of JSON takes a while: never on the MIDI or audio thread. `map`, when given, is
+// filled with where each track, pad and pattern came from. `stock_steps`: read for sample-purist's Purist, which turns
+// Sample mode's values as the stock app does: each pad's at the stock app's steps (model/sampler.h StockValue), the
+// kit's volume from the track's (engine/sampler.h kit_stock_step), Classic wide open kept, the filter envelope read with
+// no Depth. Melodee reads without.
+std::string import_mpc_project(const std::vector<uint8_t>& file, const std::string& path, Project& project, PatternBank& patterns, MpcImport& report,
+                               MpcProjectMap* map = nullptr, bool stock_steps = false);
 
 // A pad of more than one layer plays them as an instrument named "<project>#<track>.<pad>"
 // (shell/mpc_program.h): the project's such pads, by "<track>.<pad>", their layers as a drum program's tags.

@@ -877,13 +877,15 @@ std::string export_mpc3_project(const Project& project, const PatternBank& patte
     // A sequence: each written track's pattern (a track's numbered pattern, or its lane of the song laid out) and, for
     // an Audio track, where its prints play. Every clip is the sequence's length, its pattern written out again each
     // time it loops: MPC 3 plays a track's clip once through the sequence.
-    const TimeSignature signature = project.time_signature();
-    const int beat_pulses = int(3840 / signature.unit);
-    const int bar_pulses = beat_pulses * signature.beats;
+    int song_key = -1; // the Song's sequence (below), -1 none
     struct Placement { int at = 0, length = 0; const PrintRecord* record = nullptr; const AudioRegion* take = nullptr; };
     auto make_sequence = [&](int key, const std::string& title, unsigned tempo, int pulses,
                              const std::function<const Pattern&(const Written&)>& pattern_of,
                              const std::function<std::vector<Placement>(const Written&)>& prints_of) {
+        // Its time signature: its pattern number's (issue 93), the Song's the project's.
+        const TimeSignature signature = key >= 0 && key < int(pattern_count) && key != song_key ? project.time_signature(unsigned(key)) : project.time_signature();
+        const int beat_pulses = int(3840 / signature.unit);
+        const int bar_pulses = beat_pulses * signature.beats;
         const int bars = std::max(1, (pulses + bar_pulses - 1) / bar_pulses);
         juce::var sequence = field(doc, "sequence").clone();
         put(sequence, "name", juce::String(title));
@@ -1068,7 +1070,6 @@ std::string export_mpc3_project(const Project& project, const PatternBank& patte
     // The song, laid out as one sequence in the first pattern number nothing uses (as Song -> new pattern does,
     // shell/song_export.cpp): each track's lane its clips' patterns end to end, each Audio track its clips' prints.
     const Song& song = project.song;
-    int song_key = -1;
     const unsigned song_bars = song.length();
     if (song_bars) {
         for (unsigned p = 0; p < pattern_count && song_key < 0; ++p) {

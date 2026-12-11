@@ -3,16 +3,18 @@
 #pragma once
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace melodee {
 
 // Melodee's own folders on the card that hold nothing to open on the MPC: Melodee/Cache (samples decoded at the
-// device's rate) and Melodee/Crashes (crash reports). The MPC's browsers (plug-ins, samples, projects) leave them out;
-// the web page's file list still shows them, so crash reports can be downloaded.
-inline bool melodee_own_folder(const std::filesystem::path& dir) {
+// device's rate) and Melodee/Crashes (crash reports); `app`: the folder of an app built from Melodee's code
+// (sample-purist's Purist/). The MPC's browsers (plug-ins, samples, projects) leave them out; the web page's file list
+// still shows them, so crash reports can be downloaded.
+inline bool melodee_own_folder(const std::filesystem::path& dir, std::string_view app = "Melodee") {
     const auto name = dir.filename().string();
-    return dir.parent_path().filename() == "Melodee" && (name == "Cache" || name == "Crashes");
+    return dir.parent_path().filename() == app && (name == "Cache" || name == "Crashes");
 }
 
 // Everything Melodee makes on the card is in Melodee/ at its top; the release's autorun/ is the only other folder

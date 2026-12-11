@@ -29,7 +29,7 @@ uint32_t model_frames_of(uint64_t device_frames, float rate) {
 }
 
 PadAudio render_pad(EngineHost& host, unsigned track, unsigned pad, const PadSound& sound, uint64_t cloud_hold, uint64_t most,
-                    float most_tail, const std::function<bool()>& keep_going) {
+                    float most_tail, const std::function<bool()>& keep_going, float gain, int64_t fixed_tail) {
     PadAudio a;
     const float rate = dsp::sample_rate();
     const unsigned B = EngineHost::block, t = track % track_count, k = pad % sampler_pads;
@@ -85,7 +85,7 @@ PadAudio render_pad(EngineHost& host, unsigned track, unsigned pad, const PadSou
         const float* r = host.print_right();
         for (unsigned f = 0; f < B; ++f) {
             if (played + f < latency) continue;
-            a.left.push_back(l[f] * flatten_gain); a.right.push_back(r[f] * flatten_gain);
+            a.left.push_back(l[f] * gain); a.right.push_back(r[f] * gain);
             if (std::fabs(l[f]) >= ring_silence || std::fabs(r[f]) >= ring_silence) loud_until = a.left.size();
         }
         played = now;
@@ -96,17 +96,21 @@ PadAudio render_pad(EngineHost& host, unsigned track, unsigned pad, const PadSou
             if (now > most) { a.error = "too long"; break; }
             continue;
         }
-        if (gone && kept >= gone_at && (kept - std::max(loud_until, gone_at) >= quiet_frames || kept - gone_at >= tail_most)) break;
+        if (fixed_tail >= 0) { // the stock app's: exactly the tail asked after its voices end, quiet or not
+            if (gone && kept >= gone_at + uint64_t(fixed_tail)) break;
+        } else if (gone && kept >= gone_at && (kept - std::max(loud_until, gone_at) >= quiet_frames || kept - gone_at >= tail_most)) break;
         if (!gone && now > most) { a.error = "too long"; break; }
         if (!started && now > uint64_t(rate)) { a.error = "it did not play"; break; } // no voice a second after the hit
     }
     host.send({Command::Type::AllNotesOff, uint8_t(t)});
     host.watch_taps(-1);
     if (!a.error.empty()) return a;
-    size_t keep = end ? size_t(end) : std::min(a.left.size(), size_t(std::max<uint64_t>(loud_until, 1)) + size_t(0.005f * rate));
+    size_t keep = end ? size_t(end)
+                : fixed_tail >= 0 ? size_t(gone_at + uint64_t(fixed_tail))
+                : std::min(a.left.size(), size_t(std::max<uint64_t>(loud_until, 1)) + size_t(0.005f * rate));
     keep = std::min(keep, a.left.size());
     a.left.resize(keep); a.right.resize(keep);
-    if (!looping) { // a few milliseconds' fade, so it ends on silence (a loop's end runs on into its turn instead)
+    if (!looping && fixed_tail < 0) { // a few milliseconds' fade, so it ends on silence (a loop's end runs on into its turn instead)
         const size_t fade = std::min(keep, size_t(0.005f * rate));
         for (size_t f = 0; f < fade; ++f) {
             const float g = float(f) / float(std::max<size_t>(fade, 1));

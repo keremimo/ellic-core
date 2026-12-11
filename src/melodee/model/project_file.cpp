@@ -249,6 +249,9 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
     at = w.begin("KGVR"); // saved with keygroup tracks: an instrument on a kit pad is one on purpose (no migration)
     w.u8(1);
     w.end(at);
+    at = w.begin("SWVR"); // saved since a pattern's swing plays at any strength (model/pattern.h Feel::swing): no migration
+    w.u8(1);
+    w.end(at);
     for (unsigned t = 0; t < track_count; ++t) {
         const auto& tr = project.tracks[t];
         at = w.begin("TRAK");
@@ -277,7 +280,7 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
             const auto& pattern = patterns.at[t][p];
             bool plain = pattern.length == 16 * sixteenth_ticks && pattern.division == Division::Sixteenth && pattern.events.empty() &&
                          pattern.motion.empty() && pattern.lanes.empty() && pattern.feel == Feel {} && pattern.euclids.empty() &&
-                         pattern.punches.empty() && !pattern.program && pattern.free; // not written: an empty Free pattern of a bar
+                         pattern.punches.empty() && !pattern.program && pattern.free && pattern.tempos.empty(); // not written: an empty Free pattern of a bar
             if (plain) continue;
             at = w.begin("EVNT");
             w.u8(t); w.u8(p); w.u32(pattern.length); w.u8(unsigned(pattern.division));
@@ -381,6 +384,12 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
                     w.end(at);
                 }
             }
+            if (!pattern.tempos.empty()) { // its tempo changes (the stock app's sequence from a song, sample-purist's Purist): tick, tenths
+                at = w.begin("PTMP");
+                w.u8(t); w.u8(p); w.u16(unsigned(pattern.tempos.size()));
+                for (const auto& s : pattern.tempos) { w.u32(s.tick); w.u16(s.tempo); }
+                w.end(at);
+            }
             if (pattern.program) { // a MIDI track's own program for it (P1-P16 also in TRAK's values, for older builds)
                 at = w.begin("PPRG");
                 w.u8(t); w.u8(p); w.u8(pattern.program);
@@ -434,6 +443,17 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
                     if (m.hold > 0xffff) { w.u32(m.tick); w.u8(m.param); w.u8(m.pad); w.u32(m.hold); }
                 w.end(at);
             }
+            // The points set by hand, that go in a line to the next (older builds skip it: they hold): after MOTK and
+            // MOTS, each by its tick and lane, so it finds its point however many of them a build loads.
+            uint32_t ramps = 0;
+            for (const auto& m : pattern.motion) ramps += m.ramp && !m.lock();
+            if (ramps) {
+                at = w.begin("MOTL");
+                w.u8(t); w.u8(p); w.u32(ramps);
+                for (const auto& m : pattern.motion)
+                    if (m.ramp && !m.lock()) { w.u32(m.tick); w.u8(m.param); w.u8(m.pad); }
+                w.end(at);
+            }
         }
     }
     bool sped = false; // the tracks' playback speeds (roadmap P1), when one is not x1
@@ -481,6 +501,12 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
     w.u8(pattern_count);
     for (auto v : project.pattern_tempo) w.u16(v);
     w.end(at);
+    if (std::any_of(project.pattern_signature.begin(), project.pattern_signature.end(), [](uint8_t v) { return v != 0; })) {
+        at = w.begin("PSIG"); // issue 93: each pattern's own time signature (index + 1, 0 none); without it none
+        w.u8(pattern_count);
+        for (auto v : project.pattern_signature) w.u8(v);
+        w.end(at);
+    }
     at = w.begin("SONG");
     const auto& song = project.song;
     w.u16(song.count);
@@ -721,6 +747,144 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         for (unsigned n = 0; n < sampler_pads; ++n) if (tr.pads[n].used() && tr.pads[n].layer_cc != layer_cc_first) { w.u8(n); w.u8(tr.pads[n].layer_cc); }
         w.end(at);
     }
+    // The stock app's steps (sample-purist's Purist; model/sampler.h StockValue): track, Kit Volume's step, then each
+    // used pad with one: pad and its steps (no_step none). Melodee sets none, so its files have no STPS; older builds
+    // skip it and keep the values at Melodee's nearest.
+    for (unsigned t = 0; t < track_count; ++t) {
+        const auto& tr = project.tracks[t];
+        auto stepped = [](const PadSound& pad) {
+            if (!pad.used()) return false;
+            for (auto s : pad.steps) if (s != no_step) return true;
+            return false;
+        };
+        unsigned count = 0;
+        for (const auto& pad : tr.pads) count += stepped(pad);
+        if (!count && tr.kit_step == no_step) continue;
+        at = w.begin("STPS");
+        w.u8(t); w.u8(tr.kit_step); w.u8(count); w.u8(stock_values);
+        for (unsigned n = 0; n < sampler_pads; ++n)
+            if (stepped(tr.pads[n])) { w.u8(n); for (auto s : tr.pads[n].steps) w.u8(s); }
+        w.end(at);
+    }
+    // Values between the stock app's steps (PadSound::step_parts, sample-purist's Purist): track, count, values, then
+    // each used pad with one: pad and its parts. Melodee sets none, so its files have no STPP; older builds skip it.
+    for (unsigned t = 0; t < track_count; ++t) {
+        const auto& tr = project.tracks[t];
+        auto parted = [](const PadSound& pad) {
+            if (!pad.used()) return false;
+            for (auto s : pad.step_parts) if (s) return true;
+            return false;
+        };
+        unsigned count = 0;
+        for (const auto& pad : tr.pads) count += parted(pad);
+        if (!count) continue;
+        at = w.begin("STPP");
+        w.u8(t); w.u8(count); w.u8(stock_values);
+        for (unsigned n = 0; n < sampler_pads; ++n)
+            if (parted(tr.pads[n])) { w.u8(n); for (auto s : tr.pads[n].step_parts) w.u8(uint8_t(s)); }
+        w.end(at);
+    }
+    // The stock app's chop of each used pad that has one (PadSound::stock_chop, sample-purist's Purist): track, then pad,
+    // chopMode, chopThreshold and chopRegions. Melodee sets none, so its files have no PCHP; older builds skip it.
+    for (unsigned t = 0; t < track_count; ++t) {
+        const auto& tr = project.tracks[t];
+        unsigned chopped = 0;
+        for (const auto& pad : tr.pads) chopped += pad.used() && pad.stock_chop != PadSound::no_stock_chop;
+        if (!chopped) continue;
+        at = w.begin("PCHP");
+        w.u8(t); w.u8(chopped);
+        for (unsigned n = 0; n < sampler_pads; ++n) {
+            const auto& pad = tr.pads[n];
+            if (pad.used() && pad.stock_chop != PadSound::no_stock_chop) { w.u8(n); w.u8(pad.stock_chop); w.u8(pad.stock_threshold); w.u8(pad.stock_regions); }
+        }
+        w.end(at);
+    }
+    // Kit pads' stock app values Melodee has no place for (sample-purist's Purist): the file's filter type shown as Off
+    // (PadSound::stock_type: bit 0 for 6, as older builds wrote it; bits 2-6 the type) and a route past Knob FX
+    // (stock_direct, bit 1); track, then pad and its bits.
+    // Melodee sets none, so its files have no PSTK; older builds skip it.
+    for (unsigned t = 0; t < track_count; ++t) {
+        const auto& tr = project.tracks[t];
+        auto bits = [](const PadSound& p) { return unsigned(p.stock_type == 6) | unsigned(p.stock_direct) << 1 | unsigned(p.stock_type & 31) << 2; };
+        unsigned count = 0;
+        for (const auto& pad : tr.pads) count += bits(pad) != 0; // empty pads too: Knob FX's list routes all 128
+        if (!count) continue;
+        at = w.begin("PSTK");
+        w.u8(t); w.u8(count);
+        for (unsigned n = 0; n < sampler_pads; ++n) if (bits(tr.pads[n])) { w.u8(n); w.u8(bits(tr.pads[n])); }
+        w.end(at);
+    }
+    // The stock app's Knob FX insert (Project::stock_knob, sample-purist's Purist): its effect, whether it is off, then
+    // its values, a float's bits each. Melodee sets none, so its files have no SKN2; older builds skip it (and read
+    // SKNB, the LP Filter's Freq and Res alone, from before).
+    if (project.stock_knob.on) {
+        at = w.begin("SKN2");
+        const auto& k = project.stock_knob;
+        w.u8(k.fx); w.u8(k.bypass ? 1 : 0); w.u8(uint8_t(k.values.size()));
+        for (float v : k.values) { uint32_t bits; std::memcpy(&bits, &v, 4); w.u32(bits); }
+        if (k.plugin < max_plugins) w.u8(k.plugin); // a card VST2 effect's plug-in entry (phase 9); older builds stop before it
+        w.end(at);
+    }
+    // The stock app's Compressor (Project::stock_comp, sample-purist's Purist): its six values, a float's bits each,
+    // then whether its insert is off. Melodee sets none, so its files have no SCMP; older builds skip it.
+    if (project.stock_comp.on) {
+        at = w.begin("SCMP");
+        for (float v : project.stock_comp.values) {
+            uint32_t bits;
+            std::memcpy(&bits, &v, 4);
+            w.u32(bits);
+        }
+        w.u8(project.stock_comp.insert_off ? 1 : 0);
+        w.end(at);
+    }
+    // The stock app's Pad FX values (Project::stock_pad_fx, sample-purist's Purist): 48 floats' bits. Melodee sets none.
+    if (project.stock_pad_fx.on) {
+        at = w.begin("SPFX");
+        for (const auto& fx : project.stock_pad_fx.values)
+            for (float v : fx) {
+                uint32_t bits;
+                std::memcpy(&bits, &v, 4);
+                w.u32(bits);
+            }
+        w.end(at);
+    }
+    // The stock app's sequencer values (Project::stock_seq, sample-purist's Purist): Rec Quant, Time Correct's swing.
+    // Melodee sets none, so its files have no SSEQ; older builds skip it.
+    if (project.stock_seq.on) {
+        at = w.begin("SSEQ");
+        w.u8(project.stock_seq.rec_quantize ? 1 : 0); w.u8(project.stock_seq.swing);
+        w.end(at);
+    }
+    // The stock app's Song (Project::stock_song, sample-purist's Purist): its steps' sequences, the patterns made from it.
+    // Melodee sets none, so its files have no SSNG; older builds skip it.
+    if (project.stock_song.on) {
+        at = w.begin("SSNG");
+        const auto& s = project.stock_song;
+        w.u16(s.count);
+        for (unsigned n = 0; n < s.count; ++n) w.u8(s.steps[n]);
+        for (auto bits : s.from_song) w.u32(bits);
+        w.end(at);
+    }
+    // Kit pads' Fine Tune past ±50 cents (to ±90, as the stock app's): track, then pad and cents. Older builds skip it
+    // and hold ±50, as every older file does.
+    for (unsigned t = 0; t < track_count; ++t) {
+        const auto& tr = project.tracks[t];
+        unsigned wide = 0;
+        for (const auto& pad : tr.pads) wide += pad.used() && std::abs(int(pad.fine)) > 50;
+        if (!wide) continue;
+        at = w.begin("PFIN");
+        w.u8(t); w.u8(wide);
+        for (unsigned n = 0; n < sampler_pads; ++n)
+            if (tr.pads[n].used() && std::abs(int(tr.pads[n].fine)) > 50) { w.u8(n); w.i16(tr.pads[n].fine); }
+        w.end(at);
+    }
+    // The Flex Beat pad picked last (FlexSettings::pad, sample-purist's Purist: the .xpj's Flex Beat Player keeps it).
+    // Melodee sets none, so its files have no FLXP; older builds skip it.
+    if (project.flex.pad) {
+        at = w.begin("FLXP");
+        w.u8(project.flex.pad);
+        w.end(at);
+    }
     // Instruments' zones trimmed (round 3 "instrument C"): pad, slot, zone, cents, tenths of a dB. ZTRM names the slot
     // in a byte; the trims of an instrument in a slot past legacy_sample_slots go in ZTRX, the slot in two.
     for (unsigned t = 0; t < track_count; ++t)
@@ -916,7 +1080,10 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
     }
     for (unsigned e = 0; e < max_plugins; ++e) { // the plug-ins: the entry, its path, its state as it saved itself
         const auto& ref = project.plugins[e];
-        if (!ref.used()) continue;
+        // Only one something plays, or the one the Knob FX insert keeps for a VST2: a removed effect's entry (kept
+        // while the project is open, for undo) is not written, and does not come back with the file.
+        const bool kept = plugin_used_by(project, e) || (project.stock_knob.on && project.stock_knob.plugin == e);
+        if (!ref.used() || !kept) continue;
         at = w.begin("PLUG");
         size_t length = std::strlen(ref.path);
         w.u8(e); w.u16(unsigned(length));
@@ -956,6 +1123,7 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         else { at = w.begin("SMPX"); w.u16(n); }
         w.text(s.path); w.text(s.name);
         w.u8(uint8_t(s.root)); // its note, after what older builds read
+        w.u8(uint8_t(s.cents)); // and its cents off it, after that
         w.end(at);
     }
     if (prints)
@@ -993,6 +1161,7 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
     auto ticks = [&](uint64_t v) { return (v * ticks_per_quarter + file_ticks / 2) / file_ticks; };
     auto signed_ticks = [&](int64_t v) { return int64_t(std::llround(double(v) * ticks_per_quarter / file_ticks)); };
     bool keygroups_known = false; // KGVR: saved since keygroup tracks
+    bool swing_known = false;     // SWVR: saved since a pattern's swing plays at any strength
     bool links_known = false;     // SEQL: saved since sequence links
     bool mutes_known = false;     // SEQL version 2: saved since scenes keep mutes
     std::array<std::bitset<pattern_count>, track_count> played_on; // KEPT: patterns whose punches may reach past their end
@@ -1048,6 +1217,8 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             file_ticks = std::max(1u, r.u16());
         } else if (name == "KGVR") {
             keygroups_known = r.u8() >= 1;
+        } else if (name == "SWVR") {
+            swing_known = r.u8() >= 1;
         } else if (name == "KITX") {
             unsigned t = r.u8();
             if (t >= track_count) continue;
@@ -1118,6 +1289,127 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             for (unsigned k = 0; k < keyed && r.ok; ++k) {
                 unsigned n = r.u8(), slot = r.u8(), key = r.u8();
                 if (n < mix_chain_count && slot < max_slots && key < fx_key_count) project->chain(n).slots[slot].key = uint8_t(key);
+            }
+        } else if (name == "PFIN") { // Fine Tune past ±50; without it the pads' ±50
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            unsigned wide = r.u8();
+            for (unsigned k = 0; k < wide && r.ok; ++k) {
+                unsigned n = r.u8();
+                const int fine = r.i16();
+                if (r.ok) project->tracks[t].pads[n % sampler_pads].fine = int8_t(std::clamp(fine, -99, 99));
+            }
+        } else if (name == "FLXP") { // the Flex Beat pad picked last (sample-purist's Purist); without it none
+            const unsigned pad = r.u8();
+            if (r.ok) project->flex.pad = uint8_t(pad <= 16 ? pad : 0);
+        } else if (name == "PSTK") { // kit pads' stock app values (sample-purist's Purist); without it none
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            const unsigned count = r.u8();
+            for (unsigned k = 0; k < count && r.ok; ++k) {
+                const unsigned n = r.u8(), bits = r.u8();
+                if (!r.ok) break;
+                auto& pad = project->tracks[t].pads[n % sampler_pads];
+                pad.stock_type = uint8_t(bits >> 2 ? bits >> 2 : bits & 1 ? 6 : 0); pad.stock_direct = (bits >> 1) & 1;
+            }
+        } else if (name == "SKNB") { // the stock app's Knob FX insert (sample-purist's Purist); without it none
+            const uint32_t bits[2] {r.u32(), r.u32()};
+            float freq = 1, res = 0;
+            std::memcpy(&freq, &bits[0], 4); std::memcpy(&res, &bits[1], 4);
+            if (r.ok && freq >= 0 && freq <= 1 && res >= 0 && res <= 1) {
+                project->stock_knob = {};
+                project->stock_knob.on = true; project->stock_knob.values[0] = freq; project->stock_knob.values[1] = res;
+            }
+        } else if (name == "SKN2") { // the stock app's Knob FX insert (sample-purist's Purist); without it none
+            Project::StockKnob k;
+            k.on = true;
+            k.fx = r.u8(); k.bypass = r.u8() != 0;
+            const unsigned count = r.u8();
+            for (unsigned n = 0; n < count && r.ok; ++n) {
+                const uint32_t bits = r.u32();
+                float v = 0;
+                std::memcpy(&v, &bits, 4);
+                if (n < k.values.size() && std::isfinite(v)) k.values[n] = std::clamp(v, 0.0f, 1.0f);
+            }
+            if (!r.done()) k.plugin = uint8_t(r.u8()); // a card VST2 effect's plug-in entry
+            if (r.ok && (k.fx < 28 || k.vst2())) project->stock_knob = k;
+        } else if (name == "SCMP") { // the stock app's Compressor (sample-purist's Purist); without it none
+            Project::StockComp c;
+            for (auto& v : c.values) {
+                const uint32_t bits = r.u32();
+                std::memcpy(&v, &bits, 4);
+                if (!(v >= 0 && v <= 1)) r.ok = false;
+            }
+            c.insert_off = r.u8() != 0;
+            if (r.ok) { c.on = true; project->stock_comp = c; }
+        } else if (name == "SPFX") { // the stock app's Pad FX values (sample-purist's Purist); without them none
+            Project::StockPadFx fx;
+            for (auto& values : fx.values)
+                for (auto& v : values) {
+                    const uint32_t bits = r.u32();
+                    std::memcpy(&v, &bits, 4);
+                    if (!(v >= 0 && v <= 1)) r.ok = false;
+                }
+            if (r.ok) { fx.on = true; project->stock_pad_fx = fx; }
+        } else if (name == "SSNG") { // the stock app's Song (sample-purist's Purist); without it none
+            auto& s = project->stock_song;
+            s = {};
+            const unsigned count = std::min<unsigned>(r.u16(), Project::StockSong::most);
+            for (unsigned n = 0; n < count && r.ok; ++n) s.steps[n] = uint8_t(r.u8() % pattern_count);
+            for (auto& bits : s.from_song) bits = r.u32();
+            if (r.ok) { s.on = true; s.count = uint16_t(count); }
+            else s = {};
+        } else if (name == "PTMP") { // a pattern's tempo changes (sample-purist's Purist); without it none
+            unsigned t = r.u8(), p = r.u8();
+            if (t >= track_count || p >= pattern_count) continue;
+            auto& pattern = patterns->at[t][p];
+            const unsigned count = std::min<unsigned>(r.u16(), max_pattern_tempos);
+            pattern.tempos.clear();
+            for (unsigned k = 0; k < count && r.ok; ++k) {
+                PatternTempo s;
+                s.tick = uint32_t(std::min<uint64_t>(ticks(r.u32()), max_pattern_ticks));
+                s.tempo = uint16_t(std::clamp(r.u16(), 300u, 3000u));
+                if (r.ok) pattern.tempos.push_back(s);
+            }
+        } else if (name == "SSEQ") { // the stock app's sequencer values (sample-purist's Purist); without it none
+            const unsigned quantize = r.u8(), swing = r.u8();
+            if (r.ok) project->stock_seq = {true, quantize != 0, uint8_t(std::clamp(swing, 50u, 75u))};
+        } else if (name == "PCHP") { // the stock app's chop of the pads (sample-purist's Purist); without it none
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            const unsigned chopped = r.u8();
+            for (unsigned k = 0; k < chopped && r.ok; ++k) {
+                auto& pad = project->tracks[t].pads[r.u8() % sampler_pads];
+                const unsigned mode = r.u8(), threshold = r.u8(), regions = r.u8();
+                if (!r.ok) break;
+                pad.stock_chop = uint8_t(mode <= 2 ? mode : PadSound::no_stock_chop);
+                pad.stock_threshold = uint8_t(std::min(threshold, 100u));
+                pad.stock_regions = uint8_t(regions == 4 || regions == 8 ? regions : 16);
+            }
+        } else if (name == "STPS") { // the stock app's steps (sample-purist's Purist); without it none
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            auto& tr = project->tracks[t];
+            const unsigned kit = r.u8(), count = r.u8(), values = r.u8();
+            tr.kit_step = uint8_t(kit <= 100 ? kit : no_step);
+            for (unsigned k = 0; k < count && r.ok; ++k) {
+                auto& pad = tr.pads[r.u8() % sampler_pads];
+                for (unsigned v = 0; v < values && r.ok; ++v) {
+                    const unsigned s = r.u8();
+                    if (v < stock_values) pad.steps[v] = uint8_t(s <= unsigned(stock_top(StockValue(v))) ? s : no_step);
+                }
+            }
+        } else if (name == "STPP") { // values between the stock app's steps (sample-purist's Purist); without it none
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            auto& tr = project->tracks[t];
+            const unsigned count = r.u8(), values = r.u8();
+            for (unsigned k = 0; k < count && r.ok; ++k) {
+                auto& pad = tr.pads[r.u8() % sampler_pads];
+                for (unsigned v = 0; v < values && r.ok; ++v) {
+                    const uint8_t s = r.u8();
+                    if (v < stock_values) pad.step_parts[v] = int8_t(s);
+                }
             }
         } else if (name == "PXFD") { // loop seam crossfades (roadmap P3); without it no pad's seam is faded
             unsigned t = r.u8();
@@ -1268,7 +1560,7 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             for (uint32_t k = 0; k < count && r.ok; ++k) {
                 uint32_t place = r.u32();
                 unsigned cut = r.u8();
-                if (r.ok && place < pattern.events.size()) pattern.events[place].cutoff = uint8_t(std::min(cut, 101u));
+                if (r.ok && place < pattern.events.size()) pattern.events[place].cutoff = uint8_t(std::min(cut, unsigned(stock_level_cutoff_base + 16))); // the stock app's levels past 101
             }
         } else if (name == "SLCE") { // issue 24: slice hits played on Chop; without it each plays its pad's region
             unsigned t = r.u8(), p = r.u8();
@@ -1456,6 +1748,17 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                 if (!r.ok || !hold) continue;
                 for (size_t n = pattern.motion_lower(tick); n < pattern.motion.size() && pattern.motion[n].tick == tick; ++n)
                     if (pattern.motion[n].on(param, pad) && pattern.motion[n].lock()) { pattern.motion[n].hold = note_ticks(ticks(hold)); break; }
+            }
+        } else if (name == "MOTL") { // Motion's ramps: which of the pattern's points (MOTK and MOTS before it) go in a line
+            unsigned t = r.u8(), p = r.u8();
+            if (t >= track_count || p >= pattern_count) continue;
+            auto& pattern = patterns->at[t][p];
+            uint32_t count = std::min<uint32_t>(r.u32(), motion_points);
+            for (uint32_t k = 0; k < count && r.ok; ++k) {
+                uint32_t tick = uint32_t(std::min<uint64_t>(ticks(r.u32()), max_pattern_ticks)); // in the file's ticks, as MOTK's
+                unsigned param = r.u8(), pad = r.u8() % sampler_pads;
+                if (!r.ok) break;
+                if (auto* m = pattern.point_at(tick, param, pad)) m->ramp = true; // a point not loaded: none
             }
         } else if (name == "MOTN" || name == "MOT2") { // the project's Motion before roadmap P1
             bool division = name == "MOTN";
@@ -1703,6 +2006,12 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                 unsigned bpm = r.u16();
                 if (r.ok && n < pattern_count) project->pattern_tempo[n] = uint16_t(bpm ? std::clamp<unsigned>(bpm, 300, 3000) : 0);
             }
+        } else if (name == "PSIG") { // issue 93
+            unsigned count = r.u8();
+            for (unsigned n = 0; n < count && r.ok; ++n) {
+                unsigned v = r.u8();
+                if (r.ok && n < pattern_count) project->pattern_signature[n] = uint8_t(v <= time_signature_count ? v : 0);
+            }
         } else if (name == "SONG") {
             auto& song = project->song;
             unsigned count = r.u16();
@@ -1854,12 +2163,18 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             // Its note; a file from before has none, and its samples play as the C they always did.
             const int root = r.done() ? root_none : int(int8_t(r.u8()));
             ref.root = int8_t(root >= 0 && root < 12 ? root : root == root_unread ? root_unread : root_none);
+            const int cents = r.done() ? cents_unread : int(int8_t(r.u8()));
+            ref.cents = ref.root < 0 ? cents_unread : cents == cents_unread ? cents_unread : int8_t(std::clamp(cents, -50, 50));
         }
         if (!r.ok) return "damaged section " + name;
     }
     if (!file.ok) return "damaged file";
-    for (unsigned t = 0; t < track_count; ++t) // before parity phase 4 a pad's decay ran from its start, and pads were Poly
-        if (!pad4[t]) for (auto& pad : project->tracks[t].pads) { pad.decay_from_start = true; pad.mono = false; }
+    // Before parity phase 4 a pad's decay ran from its start, and pads were Poly. Pads with a sample only: a file
+    // keeps no others, so a track with none has no PAD4 either, and its empty pads stay at the defaults, as every
+    // empty pad of a track that has one (else they would change at each save, and a save into an MPC project saw
+    // every empty pad changed: shell/mpc_project_save.h).
+    for (unsigned t = 0; t < track_count; ++t)
+        if (!pad4[t]) for (auto& pad : project->tracks[t].pads) if (pad.used()) { pad.decay_from_start = true; pad.mono = false; }
     for (unsigned t = 0; t < track_count; ++t) { // before Cloud was each pad's, a kit had one: when on, its values onto every pad
         auto& tr = project->tracks[t];
         if (tr.engine != EngineKind::Sampler || !tr.params[sampler::Cloud]) continue;
@@ -1897,6 +2212,13 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
     // From before sequence links: each scene with notes, a name, tempo or colour plays its column, as it did.
     if (!links_known) keep_columns(*project, *patterns);
     if (!mutes_known) mutes_from_mix(*project); // from before scenes kept mutes: each keeps the mute as saved
+    // From before a pattern's swing played at any strength: it was heard only with Time Correct's strength, scaled by it.
+    // The swing scaled the same way, so each pattern sounds as it did (to half a percent of swing). Not with a feel grid
+    // (sample-purist's RT Swing), which still plays it with the strength.
+    if (!swing_known && !feel_grid())
+        for (auto& track : patterns->at)
+            for (auto& pattern : track)
+                if (auto& f = pattern.feel; f.swing > 50) f.swing = uint8_t(50 + (unsigned(f.swing - 50) * f.strength + 50) / 100);
     for (unsigned t = 0; t < track_count; ++t) // freeze plan F3: takes only on audio tracks' patterns
         if (project->tracks[t].engine != EngineKind::Audio) for (auto& p : patterns->at[t]) p.audio = AudioRegion {};
     target = *project;
@@ -1910,8 +2232,14 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
 // A kit bank as a file: "MLDBANK1", then sections as a project's. BNAM its
 // name, BSMP the files its pads play, BPAD / BPD4 the pads (the records of
 // TRAK and PAD4, numbered 0-15 and naming BSMP's entries), BPFX their chains.
+// Several banks of a kit in one file: the first bank's sections at the top, as
+// a one-bank file's (a build from before reads that one), BLET the kit's bank
+// it was saved from, then a BANK section for each further bank: that bank's
+// letter, then its own sections.
 namespace {
 constexpr char bank_magic[8] {'M', 'L', 'D', 'B', 'A', 'N', 'K', '1'};
+void write_bank_parts(Writer& w, const BankFile& bank);
+bool read_bank_part(const std::string& name, Reader& r, BankFile& bank);
 }
 
 unsigned BankFile::used() const {
@@ -1926,7 +2254,36 @@ std::vector<uint8_t> save_bank(const BankFile& bank) {
     size_t at = w.begin("BNAM");
     w.text(bank.name);
     w.end(at);
-    at = w.begin("BSMP");
+    write_bank_parts(w, bank);
+    return std::move(w.out);
+}
+
+std::vector<uint8_t> save_banks(const BankSet& set) {
+    Writer w;
+    w.out.assign(bank_magic, bank_magic + 8);
+    size_t at = w.begin("BNAM");
+    w.text(set.name);
+    w.end(at);
+    for (size_t k = 0; k < set.banks.size(); ++k) {
+        const auto& e = set.banks[k];
+        if (k == 0) {
+            at = w.begin("BLET");
+            w.u8(e.from % sampler_banks);
+            w.end(at);
+            write_bank_parts(w, e.bank);
+            continue;
+        }
+        at = w.begin("BANK");
+        w.u8(e.from % sampler_banks);
+        write_bank_parts(w, e.bank);
+        w.end(at);
+    }
+    return std::move(w.out);
+}
+
+namespace {
+void write_bank_parts(Writer& w, const BankFile& bank) {
+    size_t at = w.begin("BSMP");
     unsigned files = 0;
     for (unsigned k = 0; k < bank_pads; ++k) files += bank.samples[k].used(); // the pads' own; their layers' go in BLSM
     w.u8(files);
@@ -2019,99 +2376,138 @@ std::vector<uint8_t> save_bank(const BankFile& bank) {
         if (bank.chains[k].count()) { w.u8(k); write_chain(w, bank.chains[k]); }
     w.u8(255);
     w.end(at);
-    return std::move(w.out);
 }
 
-bool load_bank(const std::vector<uint8_t>& data, BankFile& out) {
+// One of a bank's sections (BSMP to BPFX) into `bank`; a tag it does not know is skipped. False: damaged.
+bool read_bank_part(const std::string& name, Reader& r, BankFile& bank) {
+    if (name == "BSMP") {
+        unsigned files = r.u8();
+        for (unsigned k = 0; k < files && r.ok; ++k) {
+            auto& ref = bank.samples[r.u8() % bank_pads];
+            r.text(ref.path, sizeof(ref.path)); r.text(ref.name, sizeof(ref.name)); ref.frames = r.u32();
+        }
+    } else if (name == "BPAD") {
+        unsigned used = r.u8();
+        for (unsigned k = 0; k < used && r.ok; ++k) read_pad(r, bank.pads.data(), bank_pads, bank_pads);
+    } else if (name == "BPD4") {
+        unsigned used = r.u8();
+        for (unsigned k = 0; k < used && r.ok; ++k) read_pad4(r, bank.pads.data(), bank_pads);
+    } else if (name == "BLSM") {
+        unsigned files = r.u8();
+        for (unsigned k = 0; k < files && r.ok; ++k) {
+            auto& ref = bank.samples[r.u8() % bank.samples.size()];
+            r.text(ref.path, sizeof(ref.path)); r.text(ref.name, sizeof(ref.name)); ref.frames = r.u32();
+        }
+    } else if (name == "BXFD") {
+        unsigned faded = r.u8();
+        for (unsigned k = 0; k < faded && r.ok; ++k) { unsigned n = r.u8(), ms = r.u8(); bank.pads[n % bank_pads].loop_xfade = uint8_t(std::min(ms, max_loop_xfade)); }
+    } else if (name == "BCOL") {
+        unsigned coloured = r.u8();
+        for (unsigned k = 0; k < coloured && r.ok; ++k) {
+            unsigned n = r.u8();
+            uint32_t colour = r.u32() & 0xFFFFFF;
+            if (r.ok) bank.pads[n % bank_pads].colour = colour;
+        }
+    } else if (name == "BKCL") {
+        unsigned kept = r.u8();
+        for (unsigned k = 0; k < kept && r.ok; ++k) {
+            unsigned n = r.u8();
+            uint32_t colour = r.u32() & 0xFFFFFF;
+            if (r.ok) bank.pads[n % bank_pads].kit_colour = colour;
+        }
+    } else if (name == "BSUB") {
+        unsigned routed = r.u8();
+        for (unsigned k = 0; k < routed && r.ok; ++k) {
+            unsigned n = r.u8(), out = r.u8();
+            if (r.ok && n < bank_pads && out <= 8) bank.pads[n].out = uint8_t(out);
+        }
+    } else if (name == "BSND") {
+        unsigned sending = r.u8();
+        for (unsigned k = 0; k < sending && r.ok; ++k) {
+            unsigned n = r.u8();
+            std::array<uint8_t, 4> sends {};
+            for (auto& send : sends) send = uint8_t(std::min(r.u8(), 100u));
+            if (r.ok) bank.pads[n % bank_pads].sends = sends;
+        }
+    } else if (name == "BCLD") {
+        unsigned clouded = r.u8();
+        for (unsigned k = 0; k < clouded && r.ok; ++k) read_cloud(r, bank.pads.data(), bank_pads);
+    } else if (name == "BLYR") {
+        unsigned used = r.u8();
+        for (unsigned k = 0; k < used && r.ok; ++k) read_layers(r, bank.pads.data(), bank_pads, unsigned(bank.samples.size()));
+    } else if (name == "BLCC") { // issue 66
+        unsigned own = r.u8();
+        for (unsigned k = 0; k < own && r.ok; ++k) {
+            unsigned n = r.u8(), cc = r.u8();
+            if (r.ok && n < bank_pads) bank.pads[n].layer_cc = uint8_t(std::clamp(cc, 1u, 127u));
+        }
+    } else if (name == "BPFX") {
+        while (r.ok && !r.done()) {
+            unsigned k = r.u8();
+            if (k >= bank_pads) break;
+            auto& chain = bank.chains[k];
+            read_chain(r, chain);
+            for (unsigned n = pad_slots; n < max_slots; ++n) chain.slots[n] = EffectSlot {};
+            chain.size = pad_slots;
+        }
+    }
+    return r.ok;
+}
+} // namespace
+
+bool load_banks(const std::vector<uint8_t>& data, BankSet& out) {
     if (data.size() < 8 || std::memcmp(data.data(), bank_magic, 8)) return false;
-    BankFile bank;
+    BankSet set;
+    set.banks.emplace_back(); // the sections at the top
     Reader file(data.data() + 8, data.size() - 8);
     while (!file.done() && file.ok) {
         char tag[5];
         Reader r = file.section(tag);
         if (!file.ok) return false;
         std::string name(tag);
-        if (name == "BNAM") {
-            r.text(bank.name, sizeof(bank.name));
-        } else if (name == "BSMP") {
-            unsigned files = r.u8();
-            for (unsigned k = 0; k < files && r.ok; ++k) {
-                auto& ref = bank.samples[r.u8() % bank_pads];
-                r.text(ref.path, sizeof(ref.path)); r.text(ref.name, sizeof(ref.name)); ref.frames = r.u32();
-            }
-        } else if (name == "BPAD") {
-            unsigned used = r.u8();
-            for (unsigned k = 0; k < used && r.ok; ++k) read_pad(r, bank.pads.data(), bank_pads, bank_pads);
-        } else if (name == "BPD4") {
-            unsigned used = r.u8();
-            for (unsigned k = 0; k < used && r.ok; ++k) read_pad4(r, bank.pads.data(), bank_pads);
-        } else if (name == "BLSM") {
-            unsigned files = r.u8();
-            for (unsigned k = 0; k < files && r.ok; ++k) {
-                auto& ref = bank.samples[r.u8() % bank.samples.size()];
-                r.text(ref.path, sizeof(ref.path)); r.text(ref.name, sizeof(ref.name)); ref.frames = r.u32();
-            }
-        } else if (name == "BXFD") {
-            unsigned faded = r.u8();
-            for (unsigned k = 0; k < faded && r.ok; ++k) { unsigned n = r.u8(), ms = r.u8(); bank.pads[n % bank_pads].loop_xfade = uint8_t(std::min(ms, max_loop_xfade)); }
-        } else if (name == "BCOL") {
-            unsigned coloured = r.u8();
-            for (unsigned k = 0; k < coloured && r.ok; ++k) {
-                unsigned n = r.u8();
-                uint32_t colour = r.u32() & 0xFFFFFF;
-                if (r.ok) bank.pads[n % bank_pads].colour = colour;
-            }
-        } else if (name == "BKCL") {
-            unsigned kept = r.u8();
-            for (unsigned k = 0; k < kept && r.ok; ++k) {
-                unsigned n = r.u8();
-                uint32_t colour = r.u32() & 0xFFFFFF;
-                if (r.ok) bank.pads[n % bank_pads].kit_colour = colour;
-            }
-        } else if (name == "BSUB") {
-            unsigned routed = r.u8();
-            for (unsigned k = 0; k < routed && r.ok; ++k) {
-                unsigned n = r.u8(), out = r.u8();
-                if (r.ok && n < bank_pads && out <= 8) bank.pads[n].out = uint8_t(out);
-            }
-        } else if (name == "BSND") {
-            unsigned sending = r.u8();
-            for (unsigned k = 0; k < sending && r.ok; ++k) {
-                unsigned n = r.u8();
-                std::array<uint8_t, 4> sends {};
-                for (auto& send : sends) send = uint8_t(std::min(r.u8(), 100u));
-                if (r.ok) bank.pads[n % bank_pads].sends = sends;
-            }
-        } else if (name == "BCLD") {
-            unsigned clouded = r.u8();
-            for (unsigned k = 0; k < clouded && r.ok; ++k) read_cloud(r, bank.pads.data(), bank_pads);
-        } else if (name == "BLYR") {
-            unsigned used = r.u8();
-            for (unsigned k = 0; k < used && r.ok; ++k) read_layers(r, bank.pads.data(), bank_pads, unsigned(bank.samples.size()));
-        } else if (name == "BLCC") { // issue 66
-            unsigned own = r.u8();
-            for (unsigned k = 0; k < own && r.ok; ++k) {
-                unsigned n = r.u8(), cc = r.u8();
-                if (r.ok && n < bank_pads) bank.pads[n].layer_cc = uint8_t(std::clamp(cc, 1u, 127u));
-            }
-        } else if (name == "BPFX") {
+        if (name == "BNAM") r.text(set.name, sizeof(set.name));
+        else if (name == "BLET") set.banks[0].from = uint8_t(r.u8() % sampler_banks);
+        else if (name == "BANK") {
+            BankSet::Entry more;
+            more.from = uint8_t(r.u8() % sampler_banks);
             while (r.ok && !r.done()) {
-                unsigned k = r.u8();
-                if (k >= bank_pads) break;
-                auto& chain = bank.chains[k];
-                read_chain(r, chain);
-                for (unsigned n = pad_slots; n < max_slots; ++n) chain.slots[n] = EffectSlot {};
-                chain.size = pad_slots;
+                char part[5];
+                Reader p = r.section(part);
+                if (!r.ok || !read_bank_part(part, p, more.bank)) return false;
             }
-        }
+            if (set.banks.size() < sampler_banks) set.banks.push_back(std::move(more));
+        } else if (!read_bank_part(name, r, set.banks[0].bank)) return false;
         if (!r.ok) return false;
     }
-    for (auto& pad : bank.pads) { // a pad whose file is not listed plays nothing; nor does such a layer
-        if (pad.used() && !bank.samples[pad.sample % bank.samples.size()].used()) pad = PadSound {};
-        for (auto& l : pad.layers) if (l.used() && !bank.samples[l.sample % bank.samples.size()].used()) l = PadLayer {};
+    for (auto& e : set.banks) {
+        std::memcpy(e.bank.name, set.name, sizeof(set.name));
+        for (auto& pad : e.bank.pads) { // a pad whose file is not listed plays nothing; nor does such a layer
+            if (pad.used() && !e.bank.samples[pad.sample % e.bank.samples.size()].used()) pad = PadSound {};
+            for (auto& l : pad.layers) if (l.used() && !e.bank.samples[l.sample % e.bank.samples.size()].used()) l = PadLayer {};
+        }
     }
-    out = bank;
+    out = std::move(set);
     return true;
+}
+
+bool load_bank(const std::vector<uint8_t>& data, BankFile& out) {
+    BankSet set;
+    if (!load_banks(data, set)) return false;
+    out = set.banks[0].bank;
+    return true;
+}
+
+BankSet banks_of(const Project& project, unsigned track, uint8_t banks, const char* name) {
+    BankSet set;
+    std::snprintf(set.name, sizeof(set.name), "%s", name);
+    for (unsigned b = 0; b < sampler_banks; ++b) {
+        if (!(banks >> b & 1)) continue;
+        BankSet::Entry e;
+        e.from = uint8_t(b);
+        e.bank = bank_of(project, track, b, name);
+        if (e.bank.used()) set.banks.push_back(std::move(e));
+    }
+    return set;
 }
 
 BankFile bank_of(const Project& project, unsigned track, unsigned bank, const char* name) {

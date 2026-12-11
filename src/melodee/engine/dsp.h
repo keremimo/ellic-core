@@ -146,14 +146,33 @@ struct Envelope {
     Stage stage = Stage::Idle;
     float level = 0;
     bool hurried = false; // the overload guard's (roadmap P2): released in about 30 ms, whatever its own release
-    struct Shape { float attack = 0.999f, decay = 0.999f, release = 0.999f, sustain = 1; };
+    // The stock MPC Sample app's envelope (sample-purist's Purist, engine/stock_pad.h): each stage a curve worked out
+    // at the end of each 64 frames from the start, the level going there in a straight line over those frames. An
+    // attack (none at 0 frames: the level starts full), then for a one shot a decay from the start, or one over the
+    // last `decay` frames of `total` once the attack is over (decay from the end; as long as the voice at most); a Note On pad holds
+    // full until let go, then its release starts at the next 64 frames.
+    struct Stock {
+        bool on = false;
+        uint8_t kind = 0;                            // 0 decay from the start, 1 decay from the end, 2 Note On
+        float attack = 0, decay = 0, release = 0;    // frames
+        float total = 0;                             // decay from the end: frames the voice plays (0: unknown, no decay)
+    };
+    struct Shape { float attack = 0.999f, decay = 0.999f, release = 0.999f, sustain = 1; Stock stock; };
     static float coefficient(float seconds) { return std::exp(-1.0f / std::max(seconds * sample_rate(), 1.0f) * 3.0f); }
     void gate(bool on) {
-        if (on) hurried = false;
+        if (on) { hurried = false; fresh = true; released = false; }
+        else if (stock && !fresh) { released = true; return; } // the stock envelope: its release starts at its next 64 frames
         stage = on ? Stage::Attack : (stage == Stage::Idle ? Stage::Idle : Stage::Release);
     }
     void hurry() { if (stage != Stage::Idle) { stage = Stage::Release; hurried = true; } }
+    // Frames since the stock envelope began.
+    float stock_elapsed() const { return elapsed + float(frame); }
+    // The level the stock envelope goes to by the end of these 64 frames (a filter's cutoff follows it).
+    float stock_target() const { return to; }
+    // Whether this frame began 64 new ones (the stock envelope worked out its next level).
+    bool stock_ticked() const { return frame == 1; }
     float next(const Shape& s) {
+        if (s.stock.on && !hurried) return stock_next(s.stock);
         switch (stage) {
         case Stage::Attack:
             level = 1.25f + (level - 1.25f) * s.attack;
@@ -173,6 +192,56 @@ struct Envelope {
         return level;
     }
     bool active() const { return stage != Stage::Idle; }
+private:
+    // The stock envelope's state: where in its 64 frames, the stage's time, the level the stage began from, and the
+    // straight line from the last end level to the next.
+    bool stock = false, fresh = false, released = false, releasing = false, ending = false;
+    uint8_t frame = 0;
+    float elapsed = 0, time = 0, from_level = 1, from = 0, to = 0, step = 0;
+    static float rise(float x) { return x >= 1.0f ? 1.0f : 8.0f / 7.0f * (1.0f - std::pow(8.0f, -x)); }
+    static float fall(float x) { return x >= 1.0f ? 0.0f : (8.0f * std::pow(8.0f, -x) - 1.0f) / 7.0f; }
+    void stock_tick(const Stock& s) {
+        if (fresh) {
+            stock = true; fresh = false; elapsed = 0; time = 0; from_level = 1; ending = releasing = false;
+            stage = s.attack > 0 ? Stage::Attack : s.kind == 0 ? Stage::Decay : Stage::Sustain;
+            from = to = s.attack > 0 ? 0.0f : 1.0f;
+        } else elapsed += 64;
+        if (ending) { stage = Stage::Idle; level = 0; from = to = step = 0; return; }
+        const float decay = s.kind == 1 && s.total > 0 ? std::min(s.decay, s.total) : s.decay;
+        if (released && !releasing) { stage = Stage::Release; releasing = true; time = 0; from_level = to; }
+        if (s.kind == 1 && s.total > 0 && !releasing && stage == Stage::Sustain && s.total - elapsed < decay) { // not during the attack
+            stage = Stage::Decay; time = 0; from_level = to;
+        }
+        time += 64;
+        float aim = 1.0f;
+        switch (stage) {
+        case Stage::Attack:
+            aim = rise(time / s.attack);
+            if (time >= s.attack) { stage = s.kind == 0 ? Stage::Decay : Stage::Sustain; time = 0; }
+            break;
+        case Stage::Decay:
+            aim = from_level * fall(time / std::max(decay, 1.0f));
+            if (aim <= 0) ending = true;
+            break;
+        case Stage::Release:
+            aim = from_level * fall(time / std::max(s.release, 1.0f));
+            if (aim <= 0) ending = true;
+            break;
+        case Stage::Sustain: aim = 1.0f; break;
+        case Stage::Idle: aim = 0; break;
+        }
+        from = to; to = aim; step = (to - from) / 64.0f;
+    }
+    float stock_next(const Stock& s) {
+        if (frame == 0) {
+            stock_tick(s);
+            if (stage == Stage::Idle) return level = 0;
+        }
+        const float at = from + float(frame) * step;
+        level = step > 0 ? std::min(at, to) : std::max(at, to);
+        if (++frame == 64) frame = 0;
+        return level;
+    }
 };
 
 // A low-frequency oscillator: triangle, saw, square or a random step.

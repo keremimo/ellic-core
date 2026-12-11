@@ -70,10 +70,30 @@ double keygroup_decibels(double value);
 uint8_t mpc_level(double value);     // a pad's or program's Volume (0.7079 is 0 dB, 1 is +6 dB) as Melodee's 0..127
 int8_t mpc_pan(double value);        // 0..1 as -50..50
 PadFilter mpc_filter(int type);      // its filter table as the pad's types; Off where it has none
+// The types the stock MPC Sample's Filter page names (Off, Classic, LPF2/4, HPF2/4, BPF2/4); it shows the others as Off.
+inline bool stock_shown_filter(int type) {
+    return type == 0 || type == 29 || type == 2 || type == 3 || type == 7 || type == 8 || type == 11 || type == 12;
+}
 // A note's Sample Slice modifier (an .xpj note's modifierValue15 and modifierActiveState15; the stock MPC Sample
 // records a hit on Chop's pads so) as Event::slice: the slice + 1 of its pad's sample's chop, the value being the
 // slice / 127. 0 (the pad's own region) when it is off, or Relative (the project's modifierPlaybackProperties), an
 // offset from a slice the pad does not play.
 uint8_t mpc_slice_hit(bool active, double value, bool relative);
+
+// What the stock MPC Sample 1.4.0.8 writes for a pad's Play page and a note (sample-purist
+// reference/session-1/FINDINGS.md, "Writer facts and sequence order"):
+// Offset (0-100 %, the start waits after the hit) as a layer's `offset`: -trunc(percent x 99.99), 50 % -4999,
+// 100 % -9999; and that value back as the percent.
+int mpc_offset_value(unsigned percent);
+uint8_t mpc_offset(double value);
+// Pad Link (0 none, 1-16 a pad of the same bank) as an instrument's simultPlayTargets.value0: the pad's bank x 16 + the
+// pad of that bank (B04 linked to 5: 21); and back for pad `pad` (0-127): 0 for a pad of another bank.
+int mpc_link_value(unsigned pad, unsigned link);
+uint8_t mpc_link(double value, unsigned pad);
+// A note's Tuning (coarse) modifier (modifierValue0, as 16 Levels Tune records it): 0.5 + semitones / 240; and back.
+double mpc_tune_modifier(int semitones);
+int8_t mpc_tune_semitones(double value);
+// A 0-1 value as the stock app writes one into a project (a note's velocity and modifiers): a float's value.
+double mpc_float(double value);
 
 } // namespace melodee

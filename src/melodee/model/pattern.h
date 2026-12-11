@@ -7,6 +7,7 @@
 #include "melodee/model/trig.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -39,6 +40,10 @@ inline Division legacy_division(unsigned value) {
 }
 
 enum StepFlag : uint8_t { step_accent = 1, step_slide = 2, step_tie = 4, step_mute = 8 }; // step_mute: kept, not played (Roll)
+// A kit note played with the stock MPC Sample's 16 Levels Tune (sample-purist's Purist): its semitones are the .xpj
+// note's Tuning modifier, written on even at 0 (the pad of the sample's own pitch), as the stock app records it. Bit 6,
+// beside the bits above and Step PLAY's; Melodee sets none.
+constexpr uint8_t step_tuned = 64;
 
 // Step PLAY (Step Edit's SOUND cards): the way a kit or keygroup pad's sample plays for a note, kept in its flags'
 // bits 4-5: as the pad plays it (its Reverse, a slice's own), forward, reversed, or one or the other at each hit.
@@ -130,16 +135,38 @@ struct Step {
 // A point of Motion (roadmap P1: kept by its pattern, at tick resolution): from `tick` on, a lane holds `value`. A
 // lane is an engine parameter, an effect's on the track's chain or the mod wheel (`param`, model/limits.h's
 // motion_* numbers), or a kit pad's own value on `pad`. A lock (`hold` above 0: a pot turned with a step or note
-// held) holds for that many ticks only, then the lane goes back to what it was.
+// held) holds for that many ticks only, then the lane goes back to what it was. A ramp (`ramp`: a point set by hand
+// on Motion) does not hold: from its tick the lane goes in a straight line to the lane's next point (locks aside)
+// up to the pattern's end, and holds when there is none. A lane whose first point is a ramp holds that point's
+// value from the pattern's start. A point on the end itself (`tick` == the pattern's length, not a lock) is never
+// played: it is where the ramp before it ends, the value the lane reaches as the pattern comes round.
 struct MotionPoint {
     uint32_t tick = 0;
     uint8_t param = 0, pad = 0;
     int16_t value = 0;
     uint32_t hold = 0; // 0..max_pattern_ticks
+    bool ramp = false;
     bool lock() const { return hold > 0; }
     bool on(unsigned p, unsigned k) const { return param == p && pad == k; }
-    bool operator==(const MotionPoint& o) const { return tick == o.tick && param == o.param && pad == o.pad && value == o.value && hold == o.hold; }
+    bool operator==(const MotionPoint& o) const {
+        return tick == o.tick && param == o.param && pad == o.pad && value == o.value && hold == o.hold && ramp == o.ramp;
+    }
     bool operator!=(const MotionPoint& o) const { return !(*this == o); }
+    // Inside a pattern of `length` ticks: before its end, or a ramp on the end itself. A recorded point there (a
+    // knob turned across the bar line, a pattern shortened after recording) stays hidden past the end, as before ramps.
+    bool within(uint32_t length) const { return tick < length || (tick == length && ramp && !lock()); }
+};
+
+// What the audio thread needs of a pattern's ramps, worked out beforehand on another thread (Pattern::plan_ramps(),
+// which played_pattern() runs): each point's ramp_end(), and the points that set their lane from the pattern's start
+// (the first of their lane, a ramp, after tick 0). Not saved or compared. An edit through the Pattern's own calls
+// drops it (write_motion, erase_point, move_point, clear_lane, cut, sort_motion), and it holds only for as many
+// points as it was made for (ramps_planned()): a copy edited after it was planned is never read with a stale one.
+struct RampPlan {
+    bool planned = false;
+    uint32_t points = 0;         // motion.size() when it was made
+    std::vector<uint32_t> ends;  // per point of motion, its ramp_end(); empty when no point is a ramp
+    std::vector<uint32_t> leads; // by tick
 };
 
 // A kit lane of its own length (roadmap P1, polymeter inside a kit): `key`'s notes loop over `length` ticks from
@@ -160,7 +187,10 @@ struct EuclidLane {
 // plays feel_pattern() of the pattern; the pages and the file keep the notes as written.
 struct Feel {
     uint8_t strength = 0;          // 0..100: notes drawn that far toward the nearest step of the pattern's Q
-    uint8_t swing = 50;            // 50..75: with strength, every second step of a straight Q that late, as Time Correct swings
+    // 50..75: the pattern's swing (Patterns K3, Time Correct K3): every note nearest a second step of a straight Q that
+    // much of a step late, at any strength. With a feel grid set (feel_grid(), sample-purist's RT Swing) it is heard
+    // only with strength, scaled by it (the stock app's RT Swing).
+    uint8_t swing = 50;
     uint8_t humanize = 0;          // 0..100: each note early or late, up to a quarter of a step of Q (fixed per note)
     uint8_t humanize_velocity = 0; // 0..100: each note softer or harder, up to 20
     // A groove taken from another pattern (groove_of()): how far each of its steps falls off the grid and how hard it
@@ -170,7 +200,7 @@ struct Feel {
     uint16_t groove_step = sixteenth_ticks;
     std::vector<int16_t> groove_offsets; // ticks, within half a step
     std::vector<uint8_t> groove_levels;  // percent, 25..175
-    bool plain() const { return !strength && !humanize && !humanize_velocity && (groove_offsets.empty() || !groove_amount); }
+    bool plain() const { return !strength && swing <= 50 && !humanize && !humanize_velocity && (groove_offsets.empty() || !groove_amount); }
     bool operator==(const Feel& o) const {
         return strength == o.strength && swing == o.swing && humanize == o.humanize && humanize_velocity == o.humanize_velocity &&
                groove_from == o.groove_from && groove_amount == o.groove_amount && groove_step == o.groove_step &&
@@ -230,6 +260,15 @@ inline std::vector<PatternPunch> heard_punches(const PunchSpan* spans, unsigned 
     return out;
 }
 
+// A tempo change inside a pattern, from its tick on (the stock MPC Sample's sequence made from a song keeps one at each
+// step's start: an .xpj sequence's seqEventList, sample-purist's Purist). Tenths of a BPM, as Project::tempo.
+struct PatternTempo {
+    uint32_t tick = 0;
+    uint16_t tempo = 1200;
+    bool operator==(const PatternTempo& o) const { return tick == o.tick && tempo == o.tempo; }
+};
+constexpr unsigned max_pattern_tempos = 256;
+
 struct Pattern {
     uint32_t length = 16 * sixteenth_ticks; // ticks
     Division division = Division::Sixteenth; // Q
@@ -245,6 +284,9 @@ struct Pattern {
     // Free length (shell/free_length.h): while it is empty, its first take sets its length, a bar at a time. K1 to
     // a number of bars, Half or Double Seq, or a launch that gives it a length turn it off.
     bool free = true;
+    RampPlan ramp_plan;                      // its ramps worked out for the audio thread (played_pattern())
+    // Its tempo changes, by tick (EngineHost plays them while it leads, under BPM per pattern); Melodee sets none.
+    std::vector<PatternTempo> tempos;
 
     unsigned q() const { return division_ticks(division); }
     // Steps of Q the pattern holds (a last part step counts).
@@ -255,7 +297,7 @@ struct Pattern {
     bool operator==(const Pattern& o) const {
         return length == o.length && division == o.division && events == o.events && motion == o.motion && lanes == o.lanes &&
                feel == o.feel && euclids == o.euclids && punches == o.punches && follow == o.follow && program == o.program &&
-               audio == o.audio && is_free() == o.is_free();
+               audio == o.audio && is_free() == o.is_free() && tempos == o.tempos;
     }
     bool operator!=(const Pattern& o) const { return !(*this == o); }
     // The first event at or after `tick`.
@@ -292,8 +334,41 @@ struct Pattern {
     bool has_lane(unsigned param, unsigned pad) const { return lane_points(param, pad) > 0; }
     // The lock on a lane at `tick`, if one starts there.
     const MotionPoint* lock_at(uint32_t tick, unsigned param, unsigned pad) const;
-    // What a lane holds at `tick` as recorded (locks aside): the last point at or before it, else `own`.
+    // What a lane holds at `tick` as recorded (locks aside): the last point at or before it (on its way to the next
+    // when it is a ramp); before the first, that one's value when it is a ramp (set by hand: the lane holds it from
+    // the pattern's start), else `own`.
     int lane_value(uint32_t tick, unsigned param, unsigned pad, int own) const;
+    // A lane's first point (locks aside) up to the pattern's end, if any.
+    const MotionPoint* first_point(unsigned param, unsigned pad) const;
+    // Where the ramp from point `n` goes: the next point on its lane (locks aside) up to the pattern's end (one on
+    // the end too), else motion.size() (it holds). Points that are not ramps go nowhere.
+    size_t ramp_end(size_t n) const;
+    // ramp_end() of every point at once, in one pass (for drawing and planning a whole pattern).
+    std::vector<uint32_t> ramp_ends() const;
+    // A ramp's value at `tick`, from `a` at `from` to `b` at `to` (rounded to the nearest); and between two points.
+    static int ramp_value(uint32_t from, int a, uint32_t to, int b, uint32_t tick);
+    static int ramp_value(const MotionPoint& from, const MotionPoint& to, uint32_t tick) {
+        return ramp_value(from.tick, from.value, to.tick, to.value, tick);
+    }
+    // Motion edited by hand: the point (not a lock) on a lane at `tick`, if one is there; that point taken out; or
+    // moved to `to` (false when another point of the lane is there, or it is past the pattern's end; on it is kept).
+    const MotionPoint* point_at(uint32_t tick, unsigned param, unsigned pad) const;
+    MotionPoint* point_at(uint32_t tick, unsigned param, unsigned pad) {
+        return const_cast<MotionPoint*>(static_cast<const Pattern&>(*this).point_at(tick, param, pad));
+    }
+    bool erase_point(uint32_t tick, unsigned param, unsigned pad);
+    bool move_point(uint32_t tick, uint32_t to, unsigned param, unsigned pad);
+    // The most lanes going in a line at any one tick (at most motion_ramps_at_once play: an edit keeps under it).
+    unsigned ramps_at_once() const;
+    // The audio thread's: ramp_plan worked out (any thread but the audio thread); whether it holds for the points
+    // there are now; and ramp_end() looked up in it (worked out afresh when it does not: never on the audio thread,
+    // which plays no ramps of a pattern not planned).
+    void plan_ramps();
+    bool ramps_planned() const { return ramp_plan.planned && ramp_plan.points == motion.size(); }
+    size_t planned_ramp_end(size_t n) const {
+        if (!ramps_planned()) return ramp_end(n);
+        return n < ramp_plan.ends.size() && ramp_plan.ends[n] < motion.size() ? ramp_plan.ends[n] : motion.size();
+    }
     void sort_motion();
 
     // Kit lanes (roadmap P1): the ticks `key` loops over (its own, else the pattern's), whether it has its own, and
@@ -346,6 +421,10 @@ Pattern played_pattern(const Pattern& p, unsigned speed);
 // Roadmap P1, the feel: the pattern as the audio thread plays it (its notes moved and their velocities scaled as its
 // Feel says; the same pattern when plain), and a groove taken from a pattern's notes (none when it has none).
 Pattern feel_pattern(const Pattern& p);
+// The step a feel's strength draws notes toward, in ticks; 0 (Melodee's) the pattern's Q. sample-purist's Purist sets
+// a sixteenth, as the stock app's RT Swing plays at 1/16 whatever Q is. Set once at the start, before any playing.
+void set_feel_grid(unsigned ticks);
+unsigned feel_grid();
 // Time Correct's APPLY (issue 55): the notes moved and their velocities set as feel_pattern() plays them, and the
 // feel back to plain, so the pattern sounds the same and Roll and Step Edit show the notes where they play. Notes
 // hidden past the pattern's end (or their kit lane's own) stay as written. Motion and note lengths are not moved.
@@ -353,8 +432,10 @@ void apply_feel(Pattern& p);
 void groove_of(const Pattern& source, Feel& feel);
 
 // The events starting in step `step` of a pattern's Q: events[first, first + count) (Step Edit lists them).
+// `centred`: the events nearest the step instead, from half a step before it (the stock app's Step Edit), a half step
+// going to the later one.
 struct StepEvents { size_t first = 0; unsigned count = 0; };
-StepEvents step_events(const Pattern& pattern, unsigned step);
+StepEvents step_events(const Pattern& pattern, unsigned step, bool centred = false);
 
 // Edits of a whole pattern (Shift + Pad 2, 3, 6, 7 and Time Correct). Each
 // keeps the pattern's notes in order; two notes landing on the same tick
@@ -375,11 +456,44 @@ uint32_t quantise_tick(const Pattern& p, uint32_t tick, unsigned grid);
 // moved by shift ticks (wrapping inside the pattern, or the note's kit lane
 // of its own length; a note hidden past either's end stays as it is).
 template <class Chosen> void time_correct(Pattern& p, Chosen&& chosen, unsigned swing, int shift);
+// The stock MPC Sample's Time Correct (sample-purist reference/session-1/FINDINGS.md, "The sequencer"): each chosen
+// note to the step of `q` nearest it with the shift taken off (a half step to the later), that step's place, every
+// second step of a straight Q late by the swing (50..75 %), then the shift added (ticks, -48..48).
+template <class Chosen> void stock_time_correct(Pattern& p, Chosen&& chosen, unsigned q, unsigned swing, int shift);
 void time_correct_all(Pattern& p, const std::array<uint64_t, 3>* keys, unsigned swing, int shift); // keys nullptr: every note
+
+// The tempo (tenths) a pattern's own changes give `at` ticks into it; 0 before the first or with none.
+inline unsigned pattern_tempo_at(const Pattern& pattern, uint32_t at) {
+    unsigned tempo = 0;
+    for (const auto& s : pattern.tempos) {
+        if (s.tick > at) break;
+        tempo = s.tempo;
+    }
+    return tempo;
+}
 
 } // namespace melodee
 
 namespace melodee {
+template <class Chosen> void stock_time_correct(Pattern& p, Chosen&& chosen, unsigned q, unsigned swing, int shift) {
+    q = std::max(q, 1u);
+    const bool triplet = (ticks_per_quarter * 4 / q) % 3 == 0;
+    const double late = triplet ? 0 : q * (double(std::clamp(swing, 50u, 75u)) - 50) / 50.0;
+    std::vector<Event> moved;
+    moved.reserve(p.events.size());
+    for (auto e : p.events) {
+        const int64_t loop = p.lane_length(e.key);
+        if (e.tick < loop && chosen(e.key)) {
+            const int64_t step = int64_t(std::floor((double(e.tick) - shift) / q + 0.5));
+            const int64_t at = step * int64_t(q) + (step % 2 ? int64_t(late + 0.5) : 0) + shift;
+            e.tick = uint32_t(((at % loop) + loop) % loop);
+        }
+        moved.push_back(e);
+    }
+    p.events.clear();
+    for (const auto& e : moved) p.add(e);
+}
+
 template <class Chosen> void time_correct(Pattern& p, Chosen&& chosen, unsigned swing, int shift) {
     unsigned q = p.q();
     double late = division_triplet(p.division) ? 0 : q * (double(swing) - 50) / 50.0;

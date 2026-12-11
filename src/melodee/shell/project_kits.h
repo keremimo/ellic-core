@@ -10,7 +10,7 @@
 
 // The project Melodee starts with, and Load Kit (parity phase 10): a
 // project's kit onto the selected track, its pads, their samples and effects,
-// no patterns; a bank file takes one bank of it. Pure.
+// no patterns; a bank file takes one bank of it, or several. Pure.
 namespace melodee {
 
 // The project Melodee starts with: every track empty, C Chromatic.
@@ -33,5 +33,12 @@ KitImport import_kit_bank(const Project& from, unsigned track, unsigned from_ban
                           const std::function<int(const SampleRef&)>& slot_for);
 // How many pads of each bank of the kit on `track` hold a sample.
 std::array<uint8_t, sampler_banks> kit_bank_pads(const Track& kit);
+// A bank file of several banks onto the kit `into`, each as import_bank: `pick` names, for each bank of the kit,
+// the file's bank (by the bank it was saved from) that goes in, -1 none. `whole`: each of the file's banks into the
+// bank it was saved from, the kit's other banks emptied (`pick` not used).
+KitImport import_banks(const BankSet& from, const std::array<int8_t, sampler_banks>& pick, bool whole, Track& into,
+                       const std::function<int(const SampleRef&)>& slot_for);
+// How many pads each bank of the kit filled, by the bank it was saved from.
+std::array<uint8_t, sampler_banks> bank_set_pads(const BankSet& set);
 
 } // namespace melodee

@@ -108,6 +108,10 @@ static_assert(motion_strip_base + motion_strip_count <= motion_bend, "the strip'
 // number), played back to the track's sound, so CC layers (a hi-hat's openness) and an SFZ's CC regions follow it.
 constexpr unsigned motion_cc = 253;
 static_assert(motion_strip_base + motion_strip_count <= motion_cc && motion_cc < motion_bend, "the CC lane fits below the pitch bend's");
+// A held note's pressure (poly aftertouch) as Seq Record took it from a pad or MIDI in (MotionPoint::pad: the key),
+// played back to the track's sound as the hand played it: a PLUGIN track's plug-in, a MIDI track's PRESSURE.
+constexpr unsigned motion_pressure = 252;
+static_assert(motion_strip_base + motion_strip_count <= motion_pressure && motion_pressure < motion_cc, "the pressure lane fits below the CC lane");
 constexpr bool is_strip_lane(unsigned param) { return param >= motion_strip_base && param < motion_strip_base + motion_strip_count; }
 constexpr StripPart strip_lane_part(unsigned param) { return strip_lane_parts[(param - motion_strip_base) % motion_strip_count]; }
 // The lane of `part`, or -1 (a switch, the key).

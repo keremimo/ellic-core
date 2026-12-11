@@ -47,8 +47,9 @@ inline bool flatten_bakes(PadParam p, const PadSound& was) {
 // `project` and `bank` (copies) made into what a flatten of kit pad `pad` of track `track` plays: print_project() of
 // the pattern the track plays, with no notes in it (the host is not started: the one hit is sent), the kit's own
 // chain, strip, tune, level, filter and modulation left out, no arp, Note Repeat, 16 Levels, chords or transpose,
-// and the pad alone in the kit: at 0 dB, centred, no sends, offset, Pad Link or mute group, onto the kit.
-inline void flatten_project(Project& project, PatternBank& bank, unsigned track, unsigned pad) {
+// and the pad alone in the kit: at 0 dB, centred, no sends, offset, Pad Link or mute group, onto the kit. `keep_mix`
+// (the stock app's Resample Pad): the pad's own volume and pan stay, as the stock app renders them.
+inline void flatten_project(Project& project, PatternBank& bank, unsigned track, unsigned pad, bool keep_mix = false) {
     const unsigned t = track % track_count, k = pad % sampler_pads, p = project.tracks[t].pattern % pattern_count;
     const auto plugins = project.plugins; // the pad's chain's plug-ins (print_project() keeps the kit chain's)
     Track& before = project.tracks[t];
@@ -69,7 +70,11 @@ inline void flatten_project(Project& project, PatternBank& bank, unsigned track,
     tr.transpose = 0;
     tr.pad_mutes = {};
     PadSound& s = tr.pads[k];
-    s.level = 100; s.pan = 0; s.sends = {}; s.out = 0; s.offset = 0; s.link = 0; s.group = 0;
+    if (!keep_mix) {
+        s.level = 100; s.pan = 0;
+        s.steps[size_t(StockValue::Volume)] = no_step; // unity, whatever stock step stood near it
+    }
+    s.sends = {}; s.out = 0; s.offset = 0; s.link = 0; s.group = 0;
     for (const auto& slot : tr.pad_fx.at[k].slots)
         if (slot.kind == plugin_effect_kind && unsigned(slot.params[0]) < max_plugins) project.plugins[unsigned(slot.params[0])] = plugins[unsigned(slot.params[0])];
 }
@@ -99,12 +104,38 @@ inline PadSound flattened_pad(const Track& kit, const PadSound& was, uint16_t sl
     s.colour = was.colour; s.kit_colour = was.kit_colour;
     s.play = was.play;
     if (was.play == PadPlay::Gate) s.release = was.release; // never let go in the render
+    for (StockValue k : {StockValue::Volume, StockValue::VelSense, StockValue::Release}) // with the stock app's steps they had
+        if (melodee_value(s, k) == melodee_value(was, k)) { s.steps[size_t(k)] = was.steps[size_t(k)]; s.step_parts[size_t(k)] = was.step_parts[size_t(k)]; }
     s.own_tempo = flatten_tempo(kit, was, tempo);
     if (was.warp == warp_seq) { s.warp = warp_seq; s.beats = 0; }
     s.loop = loop;
     s.loop_lock = !loop || !loop_start;
     s.loop_start = loop ? loop_start : 0;
     s.loop_xfade = loop ? was.loop_xfade : 0;
+    return s;
+}
+
+// The stock app's Resample Pad (sample-purist reference/session-1/FINDINGS.md, "Chop, Normalize and Flatten"): pad
+// `was` on sample slot `slot`, the whole file, with what the render took in back at the stock app's own values: Semi
+// and Fine Tune 0, Volume 0 dB, Pan centre, the filter Classic wide open (cutoff 127), both envelopes' Attack 0. The
+// rest stays as it was (the stock app left Decay, Release, Reso, Depth and the play values as they were in the run),
+// but what the render played that would play again: the layers, Reverse, Warp, Cloud and Loop.
+inline PadSound stock_flattened_pad(const PadSound& was, uint16_t slot) {
+    PadSound s = was;
+    s.sample = slot;
+    s.start = 0; s.end = 0;
+    s.loop_lock = true; s.loop_start = 0;
+    s.layers = {};
+    s.reverse = false; s.warp = warp_off; s.beats = 0; s.cloud = false; s.loop = false; // in the render, not played again
+    s.pitch = 0; s.fine = 0;
+    s.level = 100; s.pan = 0;
+    s.steps[size_t(StockValue::Volume)] = no_step; // 0 dB: the stock app's 0.7079, between its hundredths
+    s.filter = PadFilter::Classic; s.stock_type = 0;
+    s.stock_direct = true; // past Knob FX's insert (destination 2), which the render holds
+    set_stock_step(s, StockValue::Cutoff, 127);
+    set_stock_step(s, StockValue::Attack, 0);
+    set_stock_step(s, StockValue::FAttack, 0);
+    s.gain = 0;
     return s;
 }
 

@@ -41,7 +41,7 @@ public:
         auto s = state_.load();
         if (s != State::Idle || !ring_) return;
         read_.store(0); write_.store(0); frames_.store(0);
-        start_at = -1; stop_at = -1; tail_frames = 0; quiet = 0;
+        start_at = -1; stop_at = -1; tail_frames = 0; quiet = 0; tail_limit = 0; tail_head = 0;
         render_rate_.store(device_rate, std::memory_order_relaxed);
         state_.store(State::Cued);
     }
@@ -56,7 +56,14 @@ public:
     bool running() const { return state_.load(std::memory_order_relaxed) == State::Running; }
     void begin(unsigned offset) { if (cued()) { start_at = int(offset); state_.store(State::Running); } }
     void finish(unsigned offset) { if (running() && stop_at < 0) stop_at = int(offset); } // the first: later ticks of the block are past it
-    void tail() { if (running()) { state_.store(State::Tail); tail_frames = 0; quiet = 0; } }
+    void tail() { if (running()) { state_.store(State::Tail); tail_frames = 0; quiet = 0; tail_limit = 0; tail_head = 0; } }
+    // A tail of exactly `frames` (at the device's rate) from `offset` in this block, silent or not (the stock app's song
+    // mixdown, sample-purist's Purist).
+    void tail_for(uint32_t frames, unsigned offset) {
+        if (!running()) return;
+        if (!frames) { finish(offset); return; }
+        state_.store(State::Tail); tail_frames = 0; quiet = 0; tail_limit = frames; tail_head = offset;
+    }
     void cancel() { // a tail is cut short, but kept
         auto s = state_.load();
         if (s == State::Tail) state_.store(State::Done);
@@ -69,6 +76,7 @@ public:
         if (s != State::Running && s != State::Tail) return false;
         from = start_at >= 0 ? std::min<unsigned>(unsigned(start_at), n) : 0;
         to = stop_at >= 0 ? std::min<unsigned>(unsigned(stop_at), n) : n;
+        if (s == State::Tail && tail_limit) to = std::min<unsigned>(to, std::max(from, std::min(tail_head, n)) + (tail_limit - std::min(tail_frames, tail_limit)));
         return to > from;
     }
     // After each block is mixed: the frames of it that belong to the render.
@@ -77,6 +85,8 @@ public:
         if (s != State::Running && s != State::Tail) return;
         unsigned from = start_at >= 0 ? std::min<unsigned>(unsigned(start_at), n) : 0;
         unsigned to = stop_at >= 0 ? std::min<unsigned>(unsigned(stop_at), n) : n;
+        const unsigned head = s == State::Tail ? std::min(tail_head, n) : 0; // the song's last frames, in the tail's first block
+        if (s == State::Tail && tail_limit) to = std::min<unsigned>(to, std::max(from, head) + (tail_limit - std::min(tail_frames, tail_limit)));
         start_at = -1;
         uint64_t w = write_.load(std::memory_order_relaxed), rd = read_.load(std::memory_order_acquire);
         if (to > from && w + (to - from) - rd > ring_frames) { state_.store(State::Failed); return; }
@@ -93,9 +103,11 @@ public:
         }
         if (stop_at >= 0) { stop_at = -1; state_.store(State::Done); return; }
         if (s == State::Tail) {
-            tail_frames += kept;
+            tail_head = 0;
+            tail_frames += kept - std::min<uint32_t>(kept, head > from ? head - from : 0);
             quiet = loudest < 0.0003f ? quiet + kept : 0;
-            if (quiet >= uint32_t(silence_seconds * float(device_rate)) || tail_frames >= tail_seconds * device_rate) state_.store(State::Done);
+            if (tail_limit ? tail_frames >= tail_limit
+                           : quiet >= uint32_t(silence_seconds * float(device_rate)) || tail_frames >= tail_seconds * device_rate) state_.store(State::Done);
         }
     }
 
@@ -134,6 +146,8 @@ private:
     std::atomic<uint32_t> frames_ {0};
     int start_at = -1, stop_at = -1; // audio thread: this block's bounds
     uint32_t tail_frames = 0, quiet = 0;
+    uint32_t tail_limit = 0; // tail_for(): the tail's frames; 0 until the mix falls silent
+    unsigned tail_head = 0;  // tail_for(): where in its first block the tail starts
 };
 
 // Roadmap P4, stems to the card: each track (after its chain, strip, level, pan and mute, as it leaves for the master or

@@ -8,6 +8,22 @@
 // producer; the engine host drains them at the start of each render().
 namespace melodee {
 
+// When a launch, or a track's off (sequence links), takes over while playing patterns (Command::Pattern's, and
+// SceneTempo's and SceneMutes', `pattern`): on the next bar; on the first bar line at or after the end of the pass the
+// track's pattern is playing; or the same for the longest pattern playing on any track, so a sequence's tracks begin
+// together as the one playing ends (Settings' Launch row).
+enum class LaunchAt : uint8_t { NextBar, PatternEnd, SequenceEnd };
+
+// LaunchAt::PatternEnd: the bar line at or after the end of the pass a pattern `length` ticks long, begun on tick
+// `start`, is playing at tick `now` (on its top: now). Ticks as the pattern plays them (a track's speed in them).
+inline uint32_t pass_end_bar(uint32_t now, uint32_t start, uint32_t length, uint32_t bar) {
+    if (!length) length = 1;
+    if (!bar) bar = 1;
+    if (start > now) start = now;
+    const uint64_t end = start + uint64_t(now - start + length - 1) / length * length;
+    return uint32_t((end + bar - 1) / bar * bar);
+}
+
 struct Command {
     enum class Type : uint8_t {
         NoteOn,      // track, index = key, value = velocity
@@ -21,7 +37,7 @@ struct Command {
                                       // Solo (and PadMute) with a position: while playing they wait for the next
                                       // multiple of that many ticks (issue 40: Rec quantize's Q), else at once
         PatternData, // track, pattern, data: the pattern's new copy (the one it replaces goes back to be freed)
-        Pattern,     // track, value = pattern to play (on the next bar while playing patterns)
+        Pattern,     // track, value = pattern to play (below 0: off), pattern = LaunchAt (its bar while playing patterns)
         Play,        // value 1: the song from bar `index`; 0: the patterns from tick `position`. track 1: a bar's count-in first
         Stop,
         Locate,      // position: the patterns playing jump there (the wheel on Patterns)
@@ -36,6 +52,7 @@ struct Command {
         EditLoop,    // track, position = first tick, index | value << 16 = ticks (0: the whole pattern): an editor's loop
         SceneTempo,  // roadmap P5: value = a scene's tempo (tenths of a BPM), taking over on the bar its patterns launch
         SceneMutes,  // index = the tracks a scene sets the mute of, value = those it mutes (a bit a track), on that bar too
+                     // (both: pattern = LaunchAt, as the scene's patterns)
         SongTempo,   // roadmap P5: the song's tempo lane, point `index`: position = its bar, value = tempo, pattern = ramp
         SongTempoCount, // value = the lane's points in use
         Tempo,       // value = tenths of a BPM
@@ -167,6 +184,11 @@ struct Command {
         // Issue 27, Settings > SEQ > Mute: value 1 Notes, a muted track or kit pad starts no new notes and what it
         // plays rings on (a MIDI track sends no All Notes Off); 0 Audio, a mute silences it at once.
         MuteMode,
+        // Issue 82, Settings > PADS > Slice fade: value = the ms a one shot's region edges inside its file fade over.
+        SliceFade,
+        // Issue 93: index = a pattern, value = its own time signature under BPM per pattern (time_signatures index + 1;
+        // 0 none, the project's).
+        PatternSignature,
         // The mixer (docs/MIXER_PLAN.md): track = a strip number (model/project.h; tracks 0-15 so far), index =
         // StripPart (model/strip.h), value: one value of that channel's strip.
         StripValue,
@@ -183,7 +205,13 @@ struct Command {
         TrackDirection,
         // The sample browser's preview level moved: track, value = level 0..127 (100 as the file is). The audition
         // sounding now glides there; the next one takes the level its own Audition carries (pad.level).
-        AuditionLevel
+        AuditionLevel,
+        // value 1: Audio Recall's ring keeps the mix as Resample takes it, whatever the source (an audio track's input
+        // monitored meanwhile is in it through Monitor); 0: the source, as the meter and takes hear it.
+        RecallMix,
+        // Pad FX as the stock app's (EngineHost::use_stock_pad_fx): index = effect 0-15, pattern = its value 0-2,
+        // position = the value's float bits (0..1, the .xpj's Trigger FX "<name> 1..3").
+        StockPadFxValue
 
     };
     enum SubPart : uint16_t { SubLevel, SubPan, SubMute, SubSolo, SubSend0 }; // SubMix's index; SubSend0 + bus

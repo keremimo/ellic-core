@@ -33,6 +33,7 @@ enum class Format : uint8_t {
     CcNumber,  // a MIDI controller number 0..127, "CC 74"
     MidiSlot,  // a MIDI track's slot address (engine/midi_engine.h): "CC 74", "CC14 1", "BEND", "PRESS", "NRPN 12"; -1 none
     Sweep,     // -100..100, a DJ filter: "LP 40" to the left, "HP 25" to the right, "Off" in the middle (engine/macros.h)
+    Ratio,     // a compressor's ratio, "4:1", as the mixer strip's COMP writes it
 };
 
 struct ParamInfo {
@@ -182,6 +183,7 @@ bool bipolar(const ParamInfo& p);
 
 // Exponential scales shared by the UI and the DSP.
 float time_seconds(int value); // Format::Time
+float time_seconds_at(float value); // the same between its whole values (a pad's stock steps, model/sampler.h)
 std::string decibels(int level); // Format::Level: "-inf", "-74.0" .. "+6.0"
 float rate_hertz(int value);   // Format::Rate
 

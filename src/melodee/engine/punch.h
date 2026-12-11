@@ -49,6 +49,7 @@ public:
     void stop();
     void set_depth(float d) { depth = d; }
     bool on() const { return held; }
+    float depth_now() const { return depth; }
     bool active() const { return held || fading > 0; }
     PunchKind kind_now() const { return kind; }
     // Run while it is off too: the history then always holds what just played, for the next start.

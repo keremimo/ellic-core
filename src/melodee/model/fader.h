@@ -29,8 +29,8 @@ static_assert(unsigned(FaderTarget::SendD) - unsigned(FaderTarget::SendA) + 1 ==
 constexpr uint8_t fader_by_engine = 255; // Track::fader_target before one is picked
 
 inline const char* fader_target_name(FaderTarget t) {
-    static const char* const names[] {"Pad Volume", "Pad Pan", "Pad Tune", "Pad Attack", "Pad Decay / Release", "Pad Cutoff",
-                                      "Kit Volume", "Mod Wheel", "Track Level", "Track Pan", "Send A", "Send B", "Send C", "Send D",
+    static const char* const names[] {"Pad Level", "Pad Pan", "Pad Tune", "Pad Attack", "Pad Decay / Release", "Pad Cutoff",
+                                      "Kit Level", "Mod Wheel", "Track Level", "Track Pan", "Send A", "Send B", "Send C", "Send D",
                                       "Pitch Bend"};
     return unsigned(t) < fader_targets ? names[unsigned(t)] : "";
 }

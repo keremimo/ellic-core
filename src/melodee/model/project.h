@@ -308,6 +308,9 @@ struct Track {
     char name[name_length] {};
     bool named = false;   // its name given on the Name sheet (Tracks, Shift + Push): kept when its sound changes
     std::array<int16_t, max_params> params {};
+    // A kit's Kit Volume at the stock app's step, hundredths of its volume (sample-purist's Purist; model/sampler.h
+    // StockValue), no_step none: its own while the kit's Level (engine/sampler.h) is its nearest. Kept in STPS.
+    uint8_t kit_step = no_step;
     Mix mix;
     uint8_t pattern = 0;  // the pattern playing
     PadLayout layout = PadLayout::Scale;
@@ -345,6 +348,12 @@ struct Track {
     // (velocity 1..127, scale steps, semitones, cutoff 0..100); the pads between go evenly from one to the other.
     // Scale's are kept for older files but unused: it goes up the key from its root.
     std::array<std::array<int8_t, 2>, 4> levels_ends {{{8, 127}, {0, 15}, {-3, 12}, {0, 100}}};
+    // The stock MPC Sample's 16 Levels on a kit (sample-purist's Purist; model/scales.h stock_scales()): its scale for
+    // Tune and the pad that plays the sample's own pitch (0-15, pad 4 as the stock app has it); Velocity and Filter at
+    // its steps. no_stock_scale: Melodee's (the ends above). Not kept in a project file: the app sets it from its
+    // settings each time 16 Levels comes on.
+    static constexpr uint8_t no_stock_scale = 0xff;
+    uint8_t levels_scale = no_stock_scale, levels_origin = 3;
     // Chord: one pad, one chord from the scale (up to four notes).
     bool chord = false, chord_hold = false;
     uint8_t chord_type = 1, chord_voicing = 0, chord_invert = 0;
@@ -409,15 +418,20 @@ struct Track {
 // The track colour a track shows (0-15): the one picked for it (Track::colour), else its place's.
 inline unsigned track_colour_slot(const Track& track, unsigned index) { return track.colour ? (track.colour - 1u) % 16u : index % 16u; }
 
-// Time signatures the project can take (Shift + K2 on Patterns), as on the
-// MPC: every pattern shares it.
+// Time signatures the project can take (Shift + K2 on Patterns); under BPM per
+// pattern each pattern number may take its own (issue 93: pattern_signature).
 struct TimeSignature { uint8_t beats = 4, unit = 4; };
 constexpr TimeSignature time_signatures[] {
     {1, 4}, {2, 4}, {3, 4}, {4, 4}, {5, 4}, {6, 4}, {7, 4}, {8, 4}, {9, 4},
     {3, 8}, {5, 8}, {6, 8}, {7, 8}, {9, 8}, {11, 8}, {12, 8}, {13, 8}, {15, 8},
     {5, 16}, {7, 16}, {9, 16}, {11, 16}, {13, 16}, {15, 16},
+    {8, 8}, {10, 8}, // the stock MPC Sample's, after Melodee's own (sample-purist's Purist): a file's index stays put
 };
 constexpr unsigned time_signature_count = sizeof(time_signatures) / sizeof(time_signatures[0]);
+constexpr unsigned melodee_signature_count = 24; // the ones Melodee's cards offer (the stock app's two come after)
+// The stock MPC Sample's thirteen (Shift + K2 on its Sequence mode, in its order) as indices into time_signatures.
+constexpr uint8_t stock_signatures[] {1, 2, 3, 4, 5, 6, 11, 12, 24, 13, 25, 14, 15};
+constexpr unsigned stock_signature_count = sizeof(stock_signatures);
 constexpr unsigned common_time = 3; // 4/4
 constexpr unsigned bar_ticks_of(TimeSignature t) { return t.beats * ticks_per_quarter * 4 / t.unit; }
 
@@ -451,6 +465,9 @@ struct Project {
     bool seq_tempo = false;
     std::array<uint16_t, pattern_count> pattern_tempo {};
     uint8_t signature = common_time; // index into time_signatures
+    // Issue 93: with seq_tempo on (BPM per pattern), pattern n's own time signature too, index into time_signatures
+    // plus one; 0 none (it plays in the project's). Off, every pattern plays in the project's.
+    std::array<uint8_t, pattern_count> pattern_signature {};
     uint8_t swing = 50;     // percent, 50 is straight
     uint8_t root = 2;       // 0 C .. 11 B
     uint8_t scale = 0;      // index into scales()
@@ -463,6 +480,67 @@ struct Project {
     FlexSettings flex {};                        // Flex Beat (Shift + Pad FX)
     std::array<Track, track_count> tracks {};
     KnobFx knob_fx {};         // Knob FX (parity phase 7)
+    // The stock app's Knob FX insert on the drum track's submix as an .xpj has it (sample-purist's Purist, kept in
+    // SKN2): the effect of its list (engine/stock_knob_fx.h; every stock project's LP Filter at Freq 1 and Res 0), its
+    // values 0..1 in its state's order, and `bypass` when the insert is off (Knob FX's B3). Heard on the kit's pads
+    // that go through the submix under EngineHost::use_stock_pads(), whether Knob FX is on or not, as the stock app
+    // plays it. Melodee sets none.
+    // A card VST2 effect (phase 9: `fx` past the 28, shell/stock_vst2.h) plays the plug-in of `plugins[plugin]`, which
+    // keeps its own state; `values` then holds its parameters 0-23 as the knobs and its state last showed them.
+    struct StockKnob {
+        bool on = false, bypass = false;
+        uint8_t fx = 9;                     // stock_knob_fx_lp
+        uint8_t plugin = no_plugin;         // a VST2 effect's entry in `plugins`
+        std::array<float, 24> values {1.0f, 0.0f};
+        float freq() const { return values[0]; }
+        float res() const { return values[1]; }
+        bool vst2() const { return fx >= 28 && plugin < max_plugins; }
+        bool operator==(const StockKnob& o) const { return on == o.on && bypass == o.bypass && fx == o.fx && plugin == o.plugin && values == o.values; }
+    };
+    StockKnob stock_knob {};
+    // The stock app's Compressor (Shift + Pad 5) as an .xpj keeps it, its "Color Compressor" insert on the outputs
+    // (sample-purist's Purist, kept in SCMP): Attack, Release, Amount, In Boost, Color and Bypass, 0..1 each as the file
+    // has them; `on` false when the file has none; `insert_off` when its insert is off (it plays as none). Played by
+    // EngineHost::use_stock_comp() in place of `compressor`. Melodee sets none.
+    struct StockComp {
+        bool on = false, insert_off = false;
+        std::array<float, 6> values {};
+        bool operator==(const StockComp& o) const { return on == o.on && insert_off == o.insert_off && values == o.values; }
+        bool operator!=(const StockComp& o) const { return !(*this == o); }
+    };
+    StockComp stock_comp {};
+    // The stock app's Pad FX values as an .xpj keeps them in its "Trigger FX" insert (sample-purist's Purist, kept in
+    // SPFX): K1-K3 of each of the sixteen (in the pads' order), 0..1 as the file has them. Purist's pages turn these;
+    // pad_fx_params follows them (engine/pad_fx_info.h stock_pad_fx_value()). Melodee sets none.
+    struct StockPadFx {
+        bool on = false;
+        std::array<std::array<float, 3>, 16> values {};
+        bool operator==(const StockPadFx& o) const { return on == o.on && values == o.values; }
+        bool operator!=(const StockPadFx& o) const { return !(*this == o); }
+    };
+    StockPadFx stock_pad_fx {};
+    // The stock app's project-wide sequencer values an .xpj keeps in data.quantiser (sample-purist's Purist, kept in
+    // SSEQ): Rec Quant on or off, and Time Correct's swing 50..75 % (its notes moved by Time Correct and its Note Repeat
+    // swung). Q is every pattern's division. Melodee sets none.
+    struct StockSeq { bool on = false, rec_quantize = false; uint8_t swing = 50; };
+    StockSeq stock_seq {};
+    // The stock app's Song (sample-purist's Purist, kept in SSNG; an .xpj's first song): its steps, each a sequence played
+    // once, and the patterns its Export made from a song (written as "From Song 1- <name>"). Melodee sets none; Purist
+    // lays the steps out as `song` before playing it (model/stock_song.h).
+    struct StockSong {
+        static constexpr unsigned most = 256;
+        bool on = false;
+        uint16_t count = 0;
+        std::array<uint8_t, most> steps {};
+        std::array<uint32_t, pattern_count / 32> from_song {};
+        bool made_from_song(unsigned p) const { return (from_song[(p % pattern_count) / 32] >> (p % 32)) & 1; }
+        bool operator==(const StockSong& o) const {
+            if (on != o.on || count != o.count || from_song != o.from_song) return false;
+            for (unsigned n = 0; n < count; ++n) if (steps[n] != o.steps[n]) return false;
+            return true;
+        }
+    };
+    StockSong stock_song {};
     MasterComp compressor {};  // Shift + Pad 5 (parity phase 7)
     Song song {};              // (Motion is each pattern's own since roadmap P1: Pattern::motion)
     std::array<Bus, bus_count> buses {};
@@ -508,6 +586,15 @@ struct Project {
     unsigned bar_ticks() const { return bar_ticks_of(time_signature()); }
     unsigned beat_ticks() const { return ticks_per_quarter * 4 / time_signature().unit; }
     uint32_t max_length() const { return max_bars * bar_ticks(); }
+    // Issue 93: pattern n's (its number on every track): its own under BPM per pattern, else the project's.
+    unsigned signature_index(unsigned pattern) const {
+        unsigned own = pattern_signature[pattern % pattern_count];
+        return seq_tempo && own ? (own - 1) % time_signature_count : signature % time_signature_count;
+    }
+    TimeSignature time_signature(unsigned pattern) const { return time_signatures[signature_index(pattern)]; }
+    unsigned bar_ticks(unsigned pattern) const { return bar_ticks_of(time_signature(pattern)); }
+    unsigned beat_ticks(unsigned pattern) const { return ticks_per_quarter * 4 / time_signature(pattern).unit; }
+    uint32_t max_length(unsigned pattern) const { return max_bars * bar_ticks(pattern); }
     // The tempo pattern n plays at (tenths of a BPM).
     unsigned tempo_of(unsigned pattern) const {
         unsigned own = pattern_tempo[pattern % pattern_count];
@@ -538,6 +625,7 @@ inline unsigned mixer_left_out(const Project& project, bool routes = false) {
 }
 
 inline bool plugin_used_by(const Project& project, unsigned entry) {
+    if (project.stock_knob.on && project.stock_knob.vst2() && project.stock_knob.plugin == entry) return true; // Purist's Knob FX
     for (const auto& t : project.tracks)
         if (t.engine == EngineKind::Plugin && t.plugin == entry) return true;
     for (unsigned n = 0; n < mix_chain_count; ++n)

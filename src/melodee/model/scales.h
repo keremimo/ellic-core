@@ -222,6 +222,38 @@ inline int kit_root_shift(const Project& project, const Track& track) {
     int root = ((int(project.root) + track.transpose - levels_root_shift(project, track)) % 12 + 12) % 12;
     return root > 6 ? root - 12 : root;
 }
+// The stock MPC Sample 1.4.0.8's 16 Levels (sample-purist's Purist, Track::levels_scale; its
+// reference/session-1/FINDINGS.md, "16 Levels"): Tune over one of nineteen scales, in the order its wheel steps them,
+// the sample's own pitch on the origin pad (pad 4) and pad n on the scale's degree n - origin, the degrees below it
+// going down the scale; Velocity pad n at 8n - 1 (7 .. 127); Filter a Cutoff modifier at the same steps, n - 1 kept
+// as the level's cutoff past Melodee's 0..100 (stock_level_cutoff_base + n - 1), so a note records which pad it was.
+struct StockScale { const char* name; uint16_t mask; }; // bit n: n semitones above the root
+inline const std::array<StockScale, 19>& stock_scales() {
+    static const std::array<StockScale, 19> list {{
+        {"Chromatic", 0xFFF}, {"Major", 0xAB5}, {"Natural Minor", 0x5AD}, {"Harmonic Minor", 0x9AD}, {"Pentatonic Major", 0x295},
+        {"Pentatonic Minor", 0x4A9}, {"Dorian", 0x6AD}, {"Phrygian", 0x5AB}, {"Lydian", 0xAD5}, {"Mixolydian", 0x6B5},
+        {"Aeolian", 0x5AD}, {"Locrian", 0x56B}, {"Blues", 0x4E9}, {"Flamenco", 0x9B3}, {"Gypsy", 0x5CD},
+        {"Hungarian Gypsy", 0x9CD}, {"Persian", 0x973}, {"Major Bebop", 0xBB5}, {"Whole Tone", 0x555},
+    }};
+    return list;
+}
+// The scale of that name, -1 none.
+inline int stock_scale_named(const std::string& name) {
+    for (unsigned n = 0; n < stock_scales().size(); ++n) if (name == stock_scales()[n].name) return int(n);
+    return -1;
+}
+// The semitones of the scale's degree `degree` from its root (0); a negative degree goes down from it.
+inline int stock_scale_semitones(unsigned scale, int degree) {
+    std::array<uint8_t, 12> steps {};
+    unsigned count = 0;
+    const unsigned mask = stock_scales()[scale % stock_scales().size()].mask;
+    for (unsigned s = 0; s < 12; ++s) if (mask & (1u << s)) steps[count++] = uint8_t(s);
+    const int c = int(count), octave = degree >= 0 ? degree / c : -((-degree + c - 1) / c);
+    return 12 * octave + steps[size_t(degree - octave * c)];
+}
+inline uint8_t stock_level_velocity(unsigned pad) { return uint8_t(8 * (pad % 16) + 7); }
+// Filter's levels: model/sampler.h stock_level_cutoff_base, stock_cutoff_modifier(), stock_level_cutoff().
+
 // A kit's 16 Levels octave (the track's, level_octave() below): 2 as it is.
 constexpr int kit_level_octave = 2, kit_lowest_octave = -1, kit_highest_octave = 7;
 struct Level { int velocity = 0, semitones = 0, cutoff = -1, shown = 0, key = -1; bool none = false; }; // none: a pad past Zones' last key
@@ -293,6 +325,13 @@ inline Level levels_of(const Project& project, const Track& track, unsigned pad)
     auto kind = LevelsKind(track.levels_kind % unsigned(LevelsKind::Count));
     if (kind == LevelsKind::Filter && track.engine != EngineKind::Sampler) kind = LevelsKind::Velocity; // a synth has no pad filter
     if (drum_pads(track)) kind = LevelsKind::Velocity;
+    if (track.levels_scale != Track::no_stock_scale && track.engine == EngineKind::Sampler
+        && (kind == LevelsKind::Velocity || kind == LevelsKind::Filter || kind == LevelsKind::Tune)) { // the stock app's
+        if (kind == LevelsKind::Velocity) out.velocity = out.shown = stock_level_velocity(pad);
+        else if (kind == LevelsKind::Filter) { out.cutoff = stock_level_cutoff_base + int(pad); out.shown = int(pad) + 1; }
+        else out.shown = out.semitones = stock_scale_semitones(track.levels_scale, int(pad) - int(track.levels_origin % 16)) + level_octave(track);
+        return out;
+    }
     const SampleRef* instrument = kind == LevelsKind::Zones ? levels_instrument(project, track) : nullptr;
     if (kind == LevelsKind::Zones && !instrument) kind = LevelsKind::Scale; // its pad no instrument now
     const auto& ends = track.levels_ends[unsigned(kind) % 4];

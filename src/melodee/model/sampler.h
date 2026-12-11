@@ -60,6 +60,41 @@ inline float volume_db(int level) {
     return level_top_db * float(std::min(level, 127) - 100) / 27.0f;
 }
 inline float volume_gain(int level) { return level <= 0 ? 0.0f : std::pow(10.0f, volume_db(level) / 20.0f); }
+// An MPC volume (0..1, 1 is +6 dB: dB = 40 log10 v + 6) as the nearest level, and a level as an MPC volume.
+inline uint8_t level_of_volume(double value) {
+    if (value <= 0) return 0;
+    double db = 40 * std::log10(value) + level_top_db;
+    if (db >= 0) return uint8_t(std::clamp(std::lround(100 + db / level_top_db * 27), 100l, 127l));
+    return uint8_t(std::clamp(std::lround(100 * std::pow(10.0, db / 37)), 1l, 100l));
+}
+inline double volume_of_level(unsigned level) {
+    if (!level) return 0.0;
+    const double db = level >= 100 ? (level - 100) / 27.0 * double(level_top_db) : 37 * std::log10(level / 100.0);
+    return std::pow(10.0, (db - double(level_top_db)) / 40);
+}
+
+// The stock MPC Sample's own steps for a pad's Sample mode values (sample-purist's Purist, which turns them as the stock
+// app does): Attack, Decay, Release, Vel Sens, Cutoff, Reso and the filter envelope's Attack, Decay, Release and
+// Depth in 128 steps (n / 127 in its files), Volume in hundredths (dB = 40 log10 v + 6). A pad keeps the step of each
+// beside Melodee's value (0..100; Volume its 0..127 level), which is always the step's nearest. Once Melodee's value
+// is moved to another, the step is no longer its own and is not used. Melodee sets none: its pads play, show and save
+// as before.
+enum class StockValue : uint8_t { Volume, Attack, Decay, Release, VelSense, Cutoff, Resonance, FAttack, FDecay, FRelease, FAmount, Count };
+constexpr unsigned stock_values = unsigned(StockValue::Count);
+constexpr uint8_t no_step = 0xff;
+constexpr int stock_top(StockValue k) { return k == StockValue::Volume ? 100 : 127; }
+// Melodee's value nearest step n of value k.
+inline int melodee_of_step(StockValue k, int n) {
+    return k == StockValue::Volume ? level_of_volume(n / 100.0) : int(std::lround(n * 100.0 / 127));
+}
+// The nearest step of Melodee's value `v` of value k.
+inline int step_of_melodee(StockValue k, int v) {
+    if (k == StockValue::Volume) return v <= 0 ? 0 : int(std::clamp(std::lround(volume_of_level(unsigned(v)) * 100), 1l, 100l));
+    return (std::clamp(v, 0, 100) * 127 + 50) / 100;
+}
+// An MPC volume's dB, and its gain, in hundredths (Volume's step).
+inline float stock_volume_db(int v) { return v <= 0 ? -INFINITY : 40.0f * std::log10(float(v) / 100.0f) + level_top_db; }
+inline float stock_volume_gain(int v) { return v <= 0 ? 0.0f : std::pow(10.0f, stock_volume_db(v) / 20.0f); }
 
 // Pad layers (roadmap P3): up to four samples on a pad. Layer 1 is the pad's
 // own sample and region; layers 2-4 are each a region of another sample with
@@ -144,6 +179,25 @@ struct PadSound {
     // there after its Pad FX, its volume and pan, at the track's level, pan and mute, as its sends are taken, instead
     // of through the track's chain and strip.
     uint8_t out = 0;
+    // The stock app's step of each StockValue (above), no_step none: set by an MPC project read for sample-purist's
+    // Purist and by its Sample mode, kept in STPS.
+    std::array<uint8_t, stock_values> steps {no_step, no_step, no_step, no_step, no_step, no_step, no_step, no_step, no_step, no_step, no_step};
+    // A value between the stock app's steps as an MPC project has it (the factory temp project's 0.43, a crafted 0.5):
+    // 256ths of a step past its step, -128..127. The stock app plays the file's value and shows its nearest step; the
+    // value turned, it is on its step (set_stock_step). Kept in STPP.
+    std::array<int8_t, stock_values> step_parts {};
+    // The stock app's chop of the pad (an .xpj instrument's chopProperties, read for sample-purist's Purist and set by
+    // its Chop, kept in PCHP): chopMode 0 Manual, 1 Threshold, 2 Regions (no_stock_chop: none read), chopThreshold
+    // 0-100 and chopRegions 4, 8 or 16 (the last Regions count, kept while another type is in use).
+    static constexpr uint8_t no_stock_chop = 0xff;
+    uint8_t stock_chop = no_stock_chop, stock_threshold = 65, stock_regions = 16;
+    // An .xpj's filter type that the stock app's Filter page shows as Off and plays (read for sample-purist's Purist,
+    // kept in PSTK): 6 its one-pole high pass, and the types its page has no name for (1 Low 1, 4-5 Low 6 and 8, 9-10
+    // High 6 and 8, 13-28); heard while the pad's filter stays Off, under SamplerEngine::set_stock(). 0 none.
+    uint8_t stock_type = 0;
+    // Not through the stock app's Knob FX insert: the pad's own route past the drum track's submix (an .xpj's
+    // mixable.audioRoute.destination other than 1: a pad Knob FX leaves out, or one Resample Pad made), for Purist.
+    bool stock_direct = false;
     uint32_t loop_point() const { return loop_lock ? start : loop_start; }
     bool used() const { return sample != no_sample; }
     bool warped() const { return warp == warp_seq || warp >= warp_min; }
@@ -169,6 +223,74 @@ struct PadSound {
         return !layered() && low_velocity == 1 && high_velocity == 127 && layer_play == LayerPlay::Velocity && layer_cc == layer_cc_first;
     }
 };
+static_assert(stock_values == 11, "PadSound::steps lists one no_step a StockValue");
+
+// The stock MPC Sample's 16 Levels Filter (model/scales.h levels_of() with Track::levels_scale): a level's cutoff, and a
+// note's Event::cutoff less one, past Melodee's 0..100 is the stock level stock_level_cutoff_base + n (pad n + 1),
+// which the note records as a Cutoff modifier: pad 1 7/127 .. pad 16 1, (8n + 7) / 127.
+constexpr int stock_level_cutoff_base = 101;
+inline double stock_cutoff_modifier(unsigned level) { return (8.0 * (level % 16) + 7.0) / 127.0; }
+// That modifier's cutoff on a pad of cutoff `own` (0..100): at 0.5 the pad's own, below it down to the bottom, above it
+// up to the top (Akai's guide: pads 1-8 from the minimum to the Cutoff, 9-16 from it to the maximum; the sound is not
+// measured against the stock app's).
+inline float stock_level_cutoff(float own, unsigned level) {
+    const double m = stock_cutoff_modifier(level);
+    return float(m < 0.5 ? own * m / 0.5 : own + (100.0 - own) * (m - 0.5) / 0.5);
+}
+
+// Melodee's value that StockValue k of a pad stands for.
+inline uint8_t& melodee_value(PadSound& p, StockValue k) {
+    switch (k) {
+    case StockValue::Volume: return p.level;
+    case StockValue::Attack: return p.attack;
+    case StockValue::Decay: return p.decay;
+    case StockValue::Release: return p.release;
+    case StockValue::VelSense: return p.velocity_sense;
+    case StockValue::Cutoff: return p.cutoff;
+    case StockValue::Resonance: return p.resonance;
+    case StockValue::FAttack: return p.filter_attack;
+    case StockValue::FDecay: return p.filter_decay;
+    case StockValue::FRelease: return p.filter_release;
+    default: return p.filter_amount;
+    }
+}
+inline uint8_t melodee_value(const PadSound& p, StockValue k) { return melodee_value(const_cast<PadSound&>(p), k); }
+// The pad's own step of value k while it is still its own (Melodee's value its nearest), else -1.
+inline int own_step(const PadSound& p, StockValue k) {
+    const uint8_t n = p.steps[size_t(k)];
+    return n != no_step && melodee_of_step(k, n) == melodee_value(p, k) ? n : -1;
+}
+// The step value k of the pad is at: its own, else the nearest of Melodee's value.
+inline int stock_step(const PadSound& p, StockValue k) {
+    const int own = own_step(p, k);
+    return own >= 0 ? own : step_of_melodee(k, melodee_value(p, k));
+}
+// Value k of the pad set to step n: the step kept, Melodee's value the nearest.
+inline void set_stock_step(PadSound& p, StockValue k, int n) {
+    n = std::clamp(n, 0, stock_top(k));
+    p.steps[size_t(k)] = uint8_t(n);
+    p.step_parts[size_t(k)] = 0;
+    melodee_value(p, k) = uint8_t(melodee_of_step(k, n));
+}
+// What value k plays at, on Melodee's 0..100: finer while the pad's own step is its own (with its part of a step past
+// it). Not for Volume (pad_gain).
+inline float pad_amount(const PadSound& p, StockValue k) {
+    const int own = own_step(p, k);
+    return own >= 0 ? (float(own) + float(p.step_parts[size_t(k)]) / 256.0f) * 100.0f / 127.0f : float(melodee_value(p, k));
+}
+// The pad's volume as a gain.
+inline float pad_gain(const PadSound& p) {
+    const int own = own_step(p, StockValue::Volume);
+    return own >= 0 ? stock_volume_gain(own) : volume_gain(p.level);
+}
+// Value k as an MPC project keeps it: 0..1 (Volume an MPC volume, 1 is +6 dB); the stock app's step when the pad has
+// its own, else Melodee's value as written before (n / 100, a level's volume).
+inline double stock_fraction(const PadSound& p, StockValue k) {
+    const int own = own_step(p, k);
+    if (k == StockValue::Volume) return own >= 0 ? own / 100.0 : volume_of_level(p.level);
+    return own >= 0 ? own / 127.0 : melodee_value(p, k) / 100.0;
+}
+
 // LAYERS' PLAY card (issue 66): the five ways a hit picks, then CC 1 to CC 127 (Cc on that controller). Picking CC
 // first, with every used layer still on the whole range, splits the range evenly between them in order (closed,
 // quarter, half, open for a hi-hat's four), CC 0 on the first.
@@ -313,6 +435,7 @@ inline void clear_trims(ZoneTrims& trims, unsigned pad) { for (auto& t : trims) 
 
 // SampleRef::root when no note is known: not looked for yet (its file still being read), or none (below).
 constexpr int8_t root_unread = -1, root_none = -2;
+constexpr int8_t cents_unread = -128; // SampleRef::cents of a note found by a build that did not keep cents
 
 struct SampleRef {
     char path[256] {};  // on the card; empty: free (255 characters: what a project file's text holds)
@@ -328,6 +451,10 @@ struct SampleRef {
     // the project: a pitch class, 0 C .. 11 B. root_none: no single note (a drum, a phrase, a chord, an instrument),
     // and every sample of a project saved before, which plays as a C as it did; root_unread until its file is read.
     int8_t root = root_unread;
+    // How far off that note it sits, -50 .. 50 cents (A = 440 Hz); 0 with no note. The TUNE page's tuner shows it
+    // and Shift + B1 sets the pad's Fine from it. Kept after the root; a file from before has cents_unread, found
+    // again when its file is next read.
+    int8_t cents = cents_unread;
     bool used() const { return path[0] != 0; }
     // A multisampled instrument, by what it is called: an .sfz, an MPC keygroup
     // program (.xpm, the MPC 3's .xty), a Logic EXS24 instrument (.exs), one

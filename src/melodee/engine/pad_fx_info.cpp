@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #include "melodee/engine/pad_fx_info.h"
+#include <cstdio>
+#include <cmath>
+#include <algorithm>
 
 namespace melodee {
 namespace {
@@ -63,5 +66,109 @@ int punch_on_pad(unsigned bank, unsigned pad) {
 }
 
 const FlexInfo& flex_beat(unsigned pad) { return flex[pad % flex_pads]; }
+
+namespace {
+// How the stock app shows and keeps a Pad FX value: a list of choices, a number from min to max (Rate's on Flanger a
+// curve through `mid` at 0.5), as `format` with its unit.
+enum class StockKind : uint8_t { None, Choice, Number, Curve, Ints, Switch };
+struct StockParam {
+    const char* label;
+    StockKind kind;
+    float min, max, mid;
+    const char* format;           // printf of the value
+    const char* const* choices;
+    unsigned count;
+};
+const char* const s_speeds[] {"2 bars", "1 bar", "1/2", "1/4", "1/4t", "1/8", "1/8t", "1/16", "1/16t", "1/32", "1/64"};
+const char* const s_divisions[] {"1/4", "1/4t", "1/8", "1/8t", "1/16", "1/16t", "1/32", "1/64"};
+const char* const s_times[] {"1/1", "1/2", "1/4d", "1/4", "1/4t", "1/8d", "1/8", "1/8t", "1/16d", "1/16", "1/16t",
+                             "1/32d", "1/32", "1/32t", "1/64d", "1/64", "1/64t"};
+const char* const s_half[] {"x1.5", "x2", "x4"};
+const char* const s_colors[] {"Cassette", "Flutter", "Tube Amp", "Vinyl", "Saturation", "Radio"};
+const char* const s_modes[] {"Normal", "X-Feedback", "Ping-Pong"};
+const char* const s_switch[] {"Off", "On"};
+constexpr StockParam S_none {"-", StockKind::None, 0, 0, 0, "", nullptr, 0};
+constexpr StockParam pct(const char* label, bool spaced) { return {label, StockKind::Number, 0, 100, 0, spaced ? "%.0f %%" : "%.0f%%", nullptr, 0}; }
+constexpr StockParam list(const char* label, const char* const* c, unsigned n) { return {label, StockKind::Choice, 0, 0, 0, "", c, n}; }
+const StockParam stock_params[16][3] {
+    {list("Speed", s_half, 3), pct("Mix", true), S_none},                                                     // Half Speed
+    {{"Rate", StockKind::Number, 0.4f, 3.2f, 0, "%.2f Hz", nullptr, 0}, pct("Depth", true), pct("Feedback", true)}, // Chorus
+    {{"Rate", StockKind::Curve, 0.02f, 10.0f, 0.4f, "%.2f Hz", nullptr, 0}, pct("Depth", true), pct("Feedback", true)},
+    {pct("Feedback", false), list("Speed", s_speeds, 11), pct("Range", false)},                                // Phaser
+    {list("Speed", s_speeds, 11), S_none, S_none},                                                            // Comb Filter
+    {pct("Resonance", false), list("Speed", s_speeds, 11), pct("Range", false)},                               // LP Filter
+    {pct("Resonance", false), list("Speed", s_speeds, 11), pct("Range", false)},                               // HP Filter
+    {pct("Resonance", false), list("Speed", s_speeds, 11), pct("Range", false)},                               // BP Filter
+    {{"Max Freq", StockKind::Number, 40, 400, 0, "%.2f Hz", nullptr, 0}, S_none, S_none},                     // Ring Mod
+    {{"Bitcrush", StockKind::Number, 24, 2, 0, "%.2f", nullptr, 0}, {"Decimator", StockKind::Number, 1, 32, 0, "%.2f", nullptr, 0}, S_none},
+    {list("Mode", s_colors, 6), S_none, S_none},                                                              // Color
+    {{"Density", StockKind::Number, 1, 300, 0, "%.1f/s", nullptr, 0}, pct("Feedback", false),
+     {"Grain Len", StockKind::Number, 10, 200, 0, "%.1f ms", nullptr, 0}},                                    // Granulator
+    {list("Division", s_divisions, 8), {"Reverse", StockKind::Switch, 0, 0, 0, "", s_switch, 2}, pct("Resonance", false)},
+    {list("Delay Time", s_divisions, 8), {"Repeats", StockKind::Ints, 2, 8, 0, "%.0f", nullptr, 7}, S_none},  // Rev Stepper
+    {list("Time", s_times, 17), {"Feedback", StockKind::Number, -99, 99, 0, "%.2f", nullptr, 0}, list("Mode", s_modes, 3)},
+    {{"Pre-Delay", StockKind::Curve, 0, 250, 62.5f, "%.0f ms", nullptr, 0}, pct("Decay", true), pct("Diffusion", true)}, // Reverb
+};
+const StockParam& stock_param(unsigned pad, unsigned k) { return stock_params[pad % 16][k % 3]; }
+// Half to even, as the stock app rounds a choice.
+long even(double x) { return std::lrint(x); }
+unsigned choice_of(const StockParam& p, float v) {
+    const unsigned last = p.count - 1;
+    const long c = even(double(v) * last);
+    return unsigned(c < 0 ? 0 : c > long(last) ? long(last) : c);
+}
+// A number from 0..1: straight from min to max, or (Curve) through mid at 0.5, as min + (mid - min)(r^2v - 1)/(r - 1),
+// r = (max - mid) / (mid - min): Flanger's Rate; Reverb's Pre-Delay is 250 v^2 (the same with mid 62.5).
+double number_of(const StockParam& p, float v) {
+    if (p.kind == StockKind::Curve) {
+        if (p.min == 0 && p.mid * 4 == p.max) return double(p.max) * v * v;
+        const double r = (double(p.max) - p.mid) / (double(p.mid) - p.min);
+        return p.min + (double(p.mid) - p.min) * (std::pow(r, 2.0 * v) - 1) / (r - 1);
+    }
+    return p.min + (double(p.max) - p.min) * v;
+}
+} // namespace
+
+float stock_pad_fx_from_knob(unsigned pad, unsigned k, int cc) {
+    const auto& p = stock_param(pad, k);
+    const float v = float(std::lround(std::clamp(cc, 0, 127) * 100.0 / 127.0)) / 100.0f;
+    if (p.kind == StockKind::Choice || p.kind == StockKind::Ints) return float(choice_of(p, v)) / float(p.count - 1);
+    return v;
+}
+
+std::string stock_pad_fx_label(unsigned pad, unsigned k) { return stock_param(pad, k).label; }
+
+std::string stock_pad_fx_text(unsigned pad, unsigned k, float v) {
+    const auto& p = stock_param(pad, k);
+    char text[32] {};
+    switch (p.kind) {
+    case StockKind::None: return "";
+    case StockKind::Choice: return p.choices[choice_of(p, v)];
+    case StockKind::Switch: return p.choices[v >= 0.5f ? 1 : 0];
+    case StockKind::Ints: std::snprintf(text, sizeof text, p.format, double(p.min + choice_of(p, v))); return text;
+    default: std::snprintf(text, sizeof text, p.format, number_of(p, v)); return text;
+    }
+}
+
+int16_t stock_pad_fx_value(unsigned pad, unsigned k, float v) {
+    const auto& p = stock_param(pad, k);
+    const auto& mine = mpc_pad_fx(pad).params[k % 3];
+    if (!mine.label) return 0;
+    long out = 0;
+    switch (p.kind) {
+    case StockKind::None: return mine.initial;
+    case StockKind::Choice: out = long(choice_of(p, v)); break;
+    case StockKind::Switch: out = v >= 0.5f ? 1 : 0; break;
+    case StockKind::Ints: out = long(p.min) + long(choice_of(p, v)); break;
+    default:
+        if (mine.format == Format::Percent || (pad % 16 == 9 && k == 1) || (pad % 16 == 14 && k == 1)) {
+            out = std::lround(double(v) * 100); // a percentage (LoFi's Decimator and Delay's Feedback as Melodee's 0..100)
+        } else {
+            const double n = number_of(p, v);
+            out = std::lround(mine.format == Format::CentiHz ? n * 100 : n);
+        }
+    }
+    return int16_t(std::clamp<long>(out, mine.min, mine.max));
+}
 
 } // namespace melodee

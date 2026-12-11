@@ -15,7 +15,6 @@ namespace melodee {
 using namespace sampler;
 
 // A one shot's region edges inside its file fade over 2 ms of the sample (edge_gain).
-constexpr double slice_edge = 0.002 * dsp::model_rate;
 
 SamplerEngine::SamplerEngine() {
     const auto& info = engine_info(EngineKind::Sampler);
@@ -73,6 +72,37 @@ SamplerEngine::Voice& SamplerEngine::free_voice() {
 void SamplerEngine::end_stream(Voice& v) {
     if (v.stream >= 0 && pager) pager->close(v.stream);
     v.stream = -1;
+    if (v.waits && pager) pager->stop_waiting();
+    if (v.gives && pager) pager->freed();
+    v.waits = nullptr;
+    v.gives = false;
+}
+
+// With every stream taken (StreamPager::stream_count, all tracks together), a voice that got none plays its held
+// start and waits. At each block's start it takes a stream that came free; and while voices wait anywhere, this
+// engine's oldest voice already let go (its release) fades out, as a choke does, and its stream goes to them.
+void SamplerEngine::share_streams() {
+    if (!pager || pager->waiters() <= 0) return;
+    for (auto& v : voices) {
+        if (!v.waits || v.pad < 0) continue;
+        const uint32_t at = uint32_t(std::max(0.0, v.stretch ? v.place : v.position));
+        const uint32_t safe = v.head_end > at ? v.head_end - at : 0; // what is held from here on
+        const int stream = pager->open(*v.waits, at, false, float(std::max(v.advance, v.step)), safe);
+        if (stream < 0) break; // none free yet
+        pager->stop_waiting();
+        v.waits = nullptr;
+        v.stream = stream;
+        v.capped = false;
+    }
+    while (pager->claim()) {
+        Voice* oldest = nullptr;
+        for (auto& v : voices)
+            if (v.pad >= 0 && v.stream >= 0 && !v.choked && v.env.stage == dsp::Envelope::Stage::Release && (!oldest || v.age < oldest->age))
+                oldest = &v;
+        if (!oldest) { pager->unclaim(); break; }
+        oldest->choked = true;
+        oldest->gives = true;
+    }
 }
 
 void SamplerEngine::start(Voice& v, const PadSound& sound, int pad, int velocity, int semitones, int cutoff, int trigger,
@@ -102,6 +132,7 @@ void SamplerEngine::start(Voice& v, const PadSound& sound, int pad, int velocity
     const uint32_t total = part ? part->total : streamed ? streamed->total : data->frames;
     v.start = std::min(zone ? zone->start : at_rate(sound.start), total - 1);
     uint32_t end = zone ? zone->end : at_rate(sound.end);
+    if (stock && !zone && end && !sound.loop) ++end; // the stock app plays to its End frame (a loop goes round before it)
     v.end = end && end <= total ? end : total;
     if (v.end <= v.start + 1) { v.pad = -1; return; }
     v.l = part ? part->left : streamed ? streamed->left : data->left.data();
@@ -144,6 +175,7 @@ void SamplerEngine::start(Voice& v, const PadSound& sound, int pad, int velocity
             if (v.reverse && part) { v.pad = -1; return; }
             v.capped = true;
             v.head_end = v.reverse ? (v.end > stream_chunk ? v.end - stream_chunk : 0) : std::min(v.start + stream_chunk, v.end);
+            if (!v.reverse) { v.waits = part ? part : streamed; pager->wait(); } // share_streams() may find it one
         }
     }
 }
@@ -173,7 +205,9 @@ void SamplerEngine::aim(Voice& v, const PadSound& sound, const SampleZone* zone,
     const double own_tune = zone ? (key - int(zone->root)) * zone->keytrack / 100.0 + zone->tune / 100.0 + sound.fine / 100.0
                                        + (trim ? trim->tune / 100.0 : 0.0)
                           : warped && tape ? 0.0 : sound.pitch + sound.fine / 100.0;
-    const double step = std::exp2((own_tune + (zone ? 0 : v.semis) + p[Tune]) / 12.0);
+    // The stock app reads at its pitch in single precision (Purist): a whole sample's reading lands on its frames.
+    const double step = stock && !zone ? double(stock::pitch_ratio(float(own_tune + (zone ? 0 : v.semis) + p[Tune])))
+                                       : std::exp2((own_tune + (zone ? 0 : v.semis) + p[Tune]) / 12.0);
     // Warp, else Follow: the speed the region moves at. Warp's Seq plays it at
     // the project's tempo from its own (by # Beats, else worked out from its
     // length); 50..200 % makes it that long. By Tape, speed and pitch move
@@ -208,54 +242,102 @@ void SamplerEngine::aim(Voice& v, const PadSound& sound, const SampleZone* zone,
     v.aim.beats = p[FollowHow] == 0 && !(keep_length && shifted);     // a note held to length wants overlapped windows
     // Volume (dB, as the MPC shows it), Normalize, and velocity by the pad's sensitivity: at 100 the gain follows
     // the velocity (64 is -6 dB, 20 is -16 dB), at 0 every hit is full.
-    const float sense = std::clamp(int(sound.velocity_sense) + (zone ? int(zone->velocity) : 0), 0, 100) / 100.0f, curve = v.velocity / 127.0f;
+    // A pad's values at the stock app's steps (model/sampler.h StockValue) play between Melodee's whole ones.
+    using SV = StockValue;
+    const float sense = std::clamp(pad_amount(sound, SV::VelSense) + (zone ? float(zone->velocity) : 0.0f), 0.0f, 100.0f) / 100.0f, curve = v.velocity / 127.0f;
     const float velocity_gain = 1.0f - sense * (1.0f - curve);
-    v.aim.gain = volume_gain(sound.level) * volume_gain(p[Level]) * velocity_gain * std::pow(10.0f, sound.gain / 2000.0f) * v.accent * v.fall;
+    // The stock app (Purist): the kit's volume a straight gain (an MPC track volume, 1 is 0 dB), pan a balance.
+    const float kit_gain = stock ? float(volume_of_level(unsigned(std::max<int>(p[Level], 0)))) : volume_gain(p[Level]);
+    v.aim.gain = pad_gain(sound) * kit_gain * velocity_gain * std::pow(10.0f, sound.gain / 2000.0f) * v.accent * v.fall;
     if (zone) v.aim.gain *= std::pow(10.0f, (zone->gain + (trim ? trim->level / 10.0f : 0.0f)) / 20.0f)
                           * zone_crossfade(*zone, v.key, std::clamp<int>(v.velocity, 1, 127)); // its xfin / xfout, by the key pressed
     const float angle = (std::clamp<float>(float(sound.pan) + (zone ? zone->pan * 50.0f : 0.0f), -50.0f, 50.0f) + 50) / 100.0f * dsp::pi / 2;
-    v.aim.left = std::cos(angle); v.aim.right = std::sin(angle); // constant power: centre is -3 dB a side, as the stock MPC plays it
+    v.aim.left = std::cos(angle); v.aim.right = std::sin(angle); // constant power: centre is -3 dB a side
+    if (stock) {
+        const float place = std::clamp<float>(float(sound.pan) + (zone ? zone->pan * 50.0f : 0.0f), -50.0f, 50.0f);
+        v.aim.left = stock::pan_left(place); v.aim.right = stock::pan_right(place);
+    }
     // The pad's envelope; the kit's DECAY scales every pad's decay. A one shot
     // that decays from the end plays whole and fades over its decay before the end.
     // A zone's stages are off the pad's, so the pad's controls still move every zone.
-    const int attack = zone ? std::clamp(sound.attack + zone->attack, 0, 100) : sound.attack;
-    const int decay = zone ? std::clamp(sound.decay + zone->decay, 0, 100) : sound.decay;
+    const float attack = zone ? std::clamp(pad_amount(sound, SV::Attack) + float(zone->attack), 0.0f, 100.0f) : pad_amount(sound, SV::Attack);
+    const float decay = zone ? std::clamp(pad_amount(sound, SV::Decay) + float(zone->decay), 0.0f, 100.0f) : pad_amount(sound, SV::Decay);
     const int sustain = zone ? std::clamp(sound.sustain + zone->sustain, 0, 100) : sound.sustain;
-    const int release = zone ? std::clamp(sound.release + zone->release, 0, 100) : sound.release;
-    const float decay_s = time_seconds(decay) * (p[Decay] / 100.0f) + 0.005f;
+    const float release = zone ? std::clamp(pad_amount(sound, SV::Release) + float(zone->release), 0.0f, 100.0f) : pad_amount(sound, SV::Release);
+    const float decay_s = time_seconds_at(decay) * (p[Decay] / 100.0f) + 0.005f;
     const bool from_end = !v.gate && !sound.decay_from_start;
     const bool hold = decay >= 100 || from_end;
     // A one shot from the start falls to silence over its decay, as the MPC's AD envelope: sustain is Note On's (a
     // pad's sustain is 100 until turned, and from the start it held the hit at full: issue 64).
     const float floor = v.gate ? sustain / 100.0f : 0.0f;
-    v.shape = {dsp::Envelope::coefficient(time_seconds(attack) * 0.3f), dsp::Envelope::coefficient(hold ? 1000.0f : decay_s),
-               dsp::Envelope::coefficient(time_seconds(release) * 0.5f + 0.003f), hold ? 1.0f : floor};
+    v.shape = {dsp::Envelope::coefficient(time_seconds_at(attack) * 0.3f), dsp::Envelope::coefficient(hold ? 1000.0f : decay_s),
+               dsp::Envelope::coefficient(time_seconds_at(release) * 0.5f + 0.003f), hold ? 1.0f : floor, {}};
     v.aim.tail = from_end && decay < 100 && !v.loop ? decay_s * dsp::sample_rate() : 0.0f;
+    // The stock app's envelopes (Purist): their own times and curves, worked out each 64 frames; the decay from the end
+    // is theirs, not the tail's fade.
+    const float device_rate = dsp::sample_rate();
+    auto stock_shape = [&](dsp::Envelope::Shape& shape, StockValue a, StockValue d, StockValue r) {
+        shape.stock.on = stock && !zone && pad < int(sampler_pads);
+        if (!shape.stock.on) return;
+        shape.stock.kind = v.gate ? 2 : from_end ? 1 : 0;
+        const float at = pad_amount(sound, a) / 100.0f;
+        shape.stock.attack = at > 0 ? stock::envelope_frames(at, device_rate) : 0.0f;
+        shape.stock.decay = stock::envelope_frames(pad_amount(sound, d) / 100.0f, device_rate);
+        shape.stock.release = stock::envelope_frames(pad_amount(sound, r) / 100.0f, device_rate);
+        shape.stock.total = 0;
+        if (shape.stock.kind == 1 && !v.loop && v.aim.step > 0) { // the frames it plays, from what it has played
+            const double left = v.reverse ? v.position - double(v.start) : double(v.end - 1) - v.position;
+            shape.stock.total = float(std::max(0.0, left) / v.aim.step) + (&shape == &v.shape ? v.env : v.filter_env).stock_elapsed();
+        }
+    };
+    stock_shape(v.shape, SV::Attack, SV::Decay, SV::Release);
+    if (v.shape.stock.on) v.aim.tail = 0;
     // The pad's filter, or 16 Levels' cutoff (Classic when the pad has none).
     PadFilter filter = sound.filter;
-    int at = sound.cutoff;
-    if (v.levels_cutoff >= 0) { at = v.levels_cutoff; if (filter == PadFilter::Off) filter = PadFilter::Classic; }
+    float at = pad_amount(sound, SV::Cutoff);
+    if (v.levels_cutoff > 100) at = stock_level_cutoff(at, unsigned(v.levels_cutoff - stock_level_cutoff_base)); // the stock app's 16 Levels Filter: the pad's own filter, moved
+    else if (v.levels_cutoff >= 0) { at = float(v.levels_cutoff); if (filter == PadFilter::Off) filter = PadFilter::Classic; }
     const bool zone_filter = zone && zone->filter != PadFilter::Off && zone->cutoff > 0;
     if (zone_filter) filter = zone->filter;
+    // Classic at the stock app's top Cutoff step with no Reso or Depth (every pad of a stock project, read with its
+    // steps): nothing to hear, so unfiltered, as such a pad played when it was read as Off. Melodee's own Classic at
+    // 100 has no step and filters as before.
+    if (filter == PadFilter::Classic && !zone_filter && v.levels_cutoff < 0 && own_step(sound, SV::Cutoff) == 127
+        && !pad_amount(sound, SV::Resonance) && !pad_amount(sound, SV::FAmount) && !stock) filter = PadFilter::Off;
     v.filter = filter;
+    // The stock app's filter (Purist): its types, the file's one-pole high pass on a pad shown Off, its own values.
+    if (stock && !zone) {
+        using K = stock::FilterKind;
+        static constexpr K kinds[] {K::Off, K::Classic, K::Lp2, K::Lp4, K::Hp2, K::Hp4, K::Bp2, K::Bp4};
+        K kind = kinds[size_t(filter) % std::size(kinds)];
+        if (filter == PadFilter::Off && sound.stock_type && v.levels_cutoff < 0) kind = stock::kind_of_type(sound.stock_type);
+        v.stock_cutoff = at / 100.0f; v.stock_reso = pad_amount(sound, SV::Resonance) / 100.0f;
+        v.stock_depth = pad_amount(sound, SV::FAmount) / 100.0f;
+        if (kind != v.stock_filter.kind()) v.stock_filter.start(kind, v.stock_cutoff, v.stock_reso, device_rate);
+        else v.stock_filter.aim(std::clamp(v.stock_cutoff + v.filter_env.stock_target() * v.stock_depth, 0.0f, 1.0f), v.stock_reso);
+        if (kind != K::Off && filter == PadFilter::Off) v.filter = PadFilter::Classic; // voice_out() runs it
+        stock_shape(v.filter_shape, SV::FAttack, SV::FDecay, SV::FRelease);
+        v.aim.filter_tail = 0;
+        return;
+    }
     v.aim.filter_tail = 0;
     if (filter == PadFilter::Off) return;
-    const float res = sound.resonance / 100.0f;
+    const float res = pad_amount(sound, SV::Resonance) / 100.0f;
     v.aim.cutoff = at / 100.0f * 9.97f;
     if (zone_filter) // its own Hz, off the pad's CUTOFF wide open, so that control still moves it
         v.aim.cutoff = std::log2(zone->cutoff / 20.0f) + (zone->cutoff_velocity * v.velocity / 127.0f + zone->cutoff_key * float(key - int(zone->cutoff_center))) / 1200.0f
                      + (at / 100.0f - 1.0f) * 9.97f;
-    v.aim.depth = sound.filter_amount / 100.0f * 7.0f; // up to seven octaves open
+    v.aim.depth = pad_amount(sound, SV::FAmount) / 100.0f * 7.0f; // up to seven octaves open
     const bool four = filter == PadFilter::Lpf4 || filter == PadFilter::Hpf4 || filter == PadFilter::Bpf4;
     v.aim.k1 = v.aim.k2 = 1.4f;
     if (filter == PadFilter::Classic) v.aim.k1 = 2.0f - 1.97f * res;
     else if (four) { v.aim.k1 = 1.848f; v.aim.k2 = std::max(0.05f, 0.765f - 0.715f * res); } // Butterworth pairs, the resonance on the second
     else v.aim.k1 = std::max(0.05f, 1.414f - 1.364f * res);
     if (zone_filter) v.aim.k1 = std::max(0.05f, std::pow(10.0f, -zone->resonance / 20.0f)); // the dB its peak has
-    const float f_decay = time_seconds(sound.filter_decay);
+    const float f_decay = time_seconds_at(pad_amount(sound, SV::FDecay));
     const bool f_hold = from_end;
-    v.filter_shape = {dsp::Envelope::coefficient(time_seconds(sound.filter_attack) * 0.3f), dsp::Envelope::coefficient(f_hold ? 1000.0f : f_decay),
-                      dsp::Envelope::coefficient(time_seconds(sound.filter_release) * 0.5f + 0.003f), f_hold ? 1.0f : sound.filter_sustain / 100.0f};
+    v.filter_shape = {dsp::Envelope::coefficient(time_seconds_at(pad_amount(sound, SV::FAttack)) * 0.3f), dsp::Envelope::coefficient(f_hold ? 1000.0f : f_decay),
+                      dsp::Envelope::coefficient(time_seconds_at(pad_amount(sound, SV::FRelease)) * 0.5f + 0.003f), f_hold ? 1.0f : sound.filter_sustain / 100.0f, {}};
     if (f_hold && !v.loop && sound.filter_decay < 100) v.aim.filter_tail = f_decay * dsp::sample_rate(); // 100 holds, as the amp's decay
 }
 
@@ -288,8 +370,8 @@ void SamplerEngine::loop_setup(Voice& v, const PadSound& sound) {
     v.loop = sound.loop && v.pad < int(sampler_pads);
     v.loop_at = std::clamp(uint32_t(std::llround(sound.loop_point() * v.scale)), v.start, v.end - 2);
     v.loop_hi = v.end; // what a stream's reading must reach before it goes round (admit())
-    v.edge_in = !v.loop && v.start > 0;              // the file's own start and end need no fade
-    v.edge_out = !v.loop && v.end < v.total;
+    v.edge_in = !v.loop && v.start > 0 && !stock;    // the file's own start and end need no fade (nor the stock app's)
+    v.edge_out = !v.loop && v.end < v.total && !stock;
     v.xfade_kind = 0; v.xfade = 0;
     if (!v.loop || !sound.loop_xfade) return;
     // Its time in the frames it reads, at most half the loop.
@@ -312,6 +394,7 @@ void SamplerEngine::reach(Voice& v, const PadSound& sound) {
     const uint32_t total = v.total;
     const uint32_t start = std::min(uint32_t(std::llround(sound.start * v.scale)), total - 1);
     uint32_t end = uint32_t(std::llround(sound.end * v.scale));
+    if (stock && end && !sound.loop) ++end; // the stock app plays to its End frame (a loop goes round before it)
     end = end && end <= total ? end : total;
     if (end <= start + 1) return;
     const bool reverse = sound.reverse;
@@ -326,7 +409,7 @@ void SamplerEngine::reach(Voice& v, const PadSound& sound) {
     const bool was_reverse = v.reverse;
     const double was_at = v.stretch ? v.place : v.position;
     // Within a region edge's fade of it counts as reached: the fade would come in a step.
-    const double at = v.stretch ? v.place : v.position, edge = slice_edge * v.scale;
+    const double at = v.stretch ? v.place : v.position, edge = edge_frames * v.scale;
     if (!sound.loop && (reverse ? at < start + edge : at >= end - 1 - edge)) { v.choked = true; return; }
     v.reverse = reverse;
     v.start = !reverse && at < start + edge ? std::min(v.start, uint32_t(std::max(0.0, at))) : start;
@@ -443,9 +526,11 @@ void SamplerEngine::refresh(Voice& v) {
         v.cutoff = v.aim.cutoff; v.depth = v.aim.depth; v.k1 = v.aim.k1; v.k2 = v.aim.k2; v.filter_tail = v.aim.filter_tail;
         v.since_tune = 1u << 30;
     }
-    // A held sustain moved: the envelope goes there at its decay, as an analogue one does.
-    if (v.env.stage == dsp::Envelope::Stage::Sustain && std::fabs(v.env.level - v.shape.sustain) > 1e-4f) v.env.stage = dsp::Envelope::Stage::Decay;
-    if (v.filter_env.stage == dsp::Envelope::Stage::Sustain && std::fabs(v.filter_env.level - v.filter_shape.sustain) > 1e-4f)
+    // A held sustain moved: the envelope goes there at its decay, as an analogue one does (not the stock app's).
+    if (!v.shape.stock.on && v.env.stage == dsp::Envelope::Stage::Sustain && std::fabs(v.env.level - v.shape.sustain) > 1e-4f)
+        v.env.stage = dsp::Envelope::Stage::Decay;
+    if (!v.filter_shape.stock.on && v.filter_env.stage == dsp::Envelope::Stage::Sustain
+        && std::fabs(v.filter_env.level - v.filter_shape.sustain) > 1e-4f)
         v.filter_env.stage = dsp::Envelope::Stage::Decay;
     if (!v.stretch && !v.cloud && !(zone && zone->on_release) && std::fabs(v.aim.step - v.aim.advance) > 1e-6) begin_stretch(v, true);
     if (v.cloud) settle(v);
@@ -730,7 +815,7 @@ void SamplerEngine::note_on(int key, int velocity) {
         pedal_count = kept;
     }
     const int cutoff = (key >> 16) & 0x7f; // bits 16-22: a slice + 1 starts at bit 23 (model/sampler.h)
-    hit((key & 0xff) - int(sampler_first_note), velocity, int8_t(key >> 8), cutoff ? std::min(cutoff - 1, 100) : -1, note_slice(key));
+    hit((key & 0xff) - int(sampler_first_note), velocity, int8_t(key >> 8), cutoff ? std::min(cutoff - 1, stock_level_cutoff_base + 15) : -1, note_slice(key));
 }
 
 void SamplerEngine::play_pad(unsigned pad, int velocity, int semitones, int cutoff, int slice) { hit(int(pad), velocity, semitones, cutoff, slice); }
@@ -802,8 +887,10 @@ void SamplerEngine::release_key(int key) {
             }
         }
     }
+    // The pad's own voices at this key's pitch alone: a KEYGROUP track's WAV and a 16 Levels pad play every key on one
+    // pad, and a key let go stopped the others held. A linked pad's (played at its own pitch) end with any press of it.
     for (auto& v : voices)
-        if (v.trigger == pad && v.pad >= 0 && v.held && (!v.zone || v.semis == semis)) { // a one shot plays on to its end (a loop until hit again)
+        if (v.trigger == pad && v.pad >= 0 && v.held && (v.pad != pad || v.semis == semis)) { // a one shot plays on to its end (a loop until hit again)
             v.held = false;
             if (v.gate) { v.env.gate(false); v.filter_env.gate(false); }
         }
@@ -946,14 +1033,14 @@ float SamplerEngine::frames_left(const Voice& v, double at, double speed) const 
 }
 
 // A region that starts or ends inside its file (a chop's slice, a trimmed
-// pad) fades in and out over 2 ms of the sample at those edges, whichever
+// pad) fades in and out over 2 ms of the sample (issue 82: Settings' Slice fade, up to 20 ms) at those edges, whichever
 // way it plays, so a cut mid-wave does not click (shell/chop.h's Zero Snap
 // puts the cuts on zero crossings; this catches what is left: stereo, DC,
 // deep bass). A loop has no fades: it would dip at every turn.
 float SamplerEngine::edge_gain(const Voice& v, double at) {
     double g = 1;
-    if (v.edge_in) g = std::min(g, (at - v.start) / (slice_edge * v.scale)); // 2 ms at the frames it reads
-    if (v.edge_out) g = std::min(g, ((v.end - 1) - at) / (slice_edge * v.scale));
+    if (v.edge_in) g = std::min(g, (at - v.start) / (edge_frames * v.scale)); // 2 ms (Slice fade) at the frames it reads
+    if (v.edge_out) g = std::min(g, ((v.end - 1) - at) / (edge_frames * v.scale));
     return float(std::clamp(g, 0.0, 1.0));
 }
 
@@ -1008,7 +1095,12 @@ void SamplerEngine::seam(const Voice& v, const float* l, const float* r, double 
 // envelope, retuned every 16 frames), the amp and the pan.
 void SamplerEngine::voice_out(Voice& v, float l, float r, float a, float left_frames, float* to_l, float* to_r, unsigned f) {
     if (v.tail > 0 && left_frames < v.tail) a *= left_frames / v.tail;
-    if (v.filter != PadFilter::Off) {
+    if (v.filter != PadFilter::Off && v.stock_filter.kind() != stock::FilterKind::Off) { // the stock app's (Purist)
+        v.filter_env.next(v.filter_shape);
+        if (v.filter_env.stock_ticked()) // its cutoff where the envelope goes by the end of these 64 frames
+            v.stock_filter.aim(std::clamp(v.stock_cutoff + v.filter_env.stock_target() * v.stock_depth, 0.0f, 1.0f), v.stock_reso);
+        v.stock_filter.process(l, r);
+    } else if (v.filter != PadFilter::Off) {
         float e = v.filter_env.next(v.filter_shape);
         if (v.filter_tail > 0 && left_frames < v.filter_tail) e *= left_frames / v.filter_tail;
         if (++v.since_tune >= 16) {
@@ -1048,13 +1140,30 @@ void SamplerEngine::voice_out(Voice& v, float l, float r, float a, float left_fr
     to_r[f] += r * a * v.right;
 }
 
+bool SamplerEngine::start_drain(Voice& v) {
+    if (!stock || v.draining || v.stock_filter.kind() == stock::FilterKind::Off || !v.env.active() || v.choked) return false;
+    v.draining = true; v.drained = 0;
+    return true;
+}
+
+void SamplerEngine::drain(Voice& v, float* to_l, float* to_r, unsigned from, unsigned frames) {
+    for (unsigned f = from; f < frames; ++f) {
+        glide(v);
+        const float a = v.env.next(v.shape) * v.gain * v.fade;
+        // To the end of the 64 frames the sound ended in: the stock app plays the rest of the block it ends in.
+        if ((v.drained && v.env.stock_ticked()) || !v.env.active()) { v.pad = -1; return; }
+        voice_out(v, 0.0f, 0.0f, a, 1e9f, to_l, to_r, f);
+        ++v.drained;
+    }
+}
+
 bool SamplerEngine::plain_run(const Voice& v, unsigned frames) const {
     if (v.gliding || v.grow || v.choked || v.xfade_kind) return false;
     if ((v.stream >= 0 || v.capped) && (v.duck != 1.0f || v.duck_to != 1.0f)) return false; // a stream's duck, frame by frame
     // Everywhere it can read this run, with a frame to spare.
     const double travel = double(frames + 1) * v.step;
     const double lo = v.reverse ? v.position - travel : v.position, hi = v.reverse ? v.position : v.position + travel;
-    const double edge = slice_edge * v.scale;
+    const double edge = edge_frames * v.scale;
     if (v.edge_in && lo - v.start < edge) return false;           // edge_gain() is exactly 1 from here
     if (v.edge_out && (v.end - 1) - hi < edge) return false;
     if (!v.loop && (v.tail > 0 || v.filter_tail > 0)) {            // voice_out()'s fades to the end not begun
@@ -1099,7 +1208,7 @@ void SamplerEngine::run_plain(Voice& v, const float* l, const float* r, float* t
     const float gain = v.gain, fade = v.fade, pan_l = v.left, pan_r = v.right;
     double position = v.position;
     dsp::Envelope env = v.env;
-    const bool holds = !filtered && !reverse && held_runs;
+    const bool holds = !filtered && !reverse && held_runs && !v.shape.stock.on; // the stock envelope counts every frame
     for (unsigned f = from; f < frames; ++f) {
         if (holds && env.stage == dsp::Envelope::Stage::Sustain) { // clear of the end (the loop's too): no wrap, no last frame
             if (unsigned run = held_run(position, step, double(v.end) - 1, v.shape.sustain * gain * fade, pan_l, pan_r, l, r, to_l, to_r, f, frames)) {
@@ -1111,7 +1220,12 @@ void SamplerEngine::run_plain(Voice& v, const float* l, const float* r, float* t
         if (loop) {
             if (reverse) while (position < v.loop_at) { position += span; v.wrapped = v.turned = true; }
             else while (position >= v.end) { position -= span; v.wrapped = v.turned = true; }
-        } else if (reverse ? position < v.start : position >= v.end - 1) { v.pad = -1; break; }
+        } else if (reverse ? position < v.start : position >= v.end - 1) {
+            v.env = env; v.position = position;
+            if (start_drain(v)) drain(v, to_l, to_r, f, frames);
+            else v.pad = -1;
+            return;
+        }
         unsigned i = unsigned(position);
         float frac = float(position - i);
         unsigned j = i + 1 < v.end ? i + 1 : loop ? v.loop_at : v.end - 1;
@@ -1658,7 +1772,7 @@ void SamplerEngine::zone_run_plain(Voice& v, const float* l, const float* r, flo
     const double step = v.step;
     const float gain = v.gain, fade = v.fade, pan_l = v.left, pan_r = v.right;
     dsp::Envelope env = v.env;
-    const bool holds = !filtered && !reverse && held_runs;
+    const bool holds = !filtered && !reverse && held_runs && !v.shape.stock.on; // the stock envelope counts every frame
     // The last place a held run may read from: under the loop's top while it goes round, under the zone's end.
     const double limit = double(round ? std::min(v.loop_hi, v.end) : v.end) - 1;
     for (unsigned f = from; f < frames; ++f) {
@@ -1763,6 +1877,7 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
     edge_step = (1.0f / 64) * dsp::model_frames();
     played_frames += frames;
     glide_setup();
+    share_streams();
     retune_voices();
     // Portamento: each sliding voice a block nearer its key (its usual 8 ms glide smooths the steps between blocks).
     for (auto& v : voices) {
@@ -1826,18 +1941,23 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
     bool knobbing = (knob_mask[0] || knob_mask[1]) && knob_l && knob_r && frames <= 128;
     if (laned) for (auto& l : *lane) if (l.pad >= 0) { l.fed = false; std::fill(l.l, l.l + frames, 0.0f); std::fill(l.r, l.r + frames, 0.0f); }
     knob_used = false;
+    stock_knob_used = false;
     // Where a pad's sound joins: the kit, the Sidechain's key (first: it must not duck itself), or Knob FX's own output.
     bool keying = key_pad >= 0 && frames <= 128;
     // Then a submix it is sent to (PadSound::out), else the kit.
+    // The stock app (set_stock()): a pad through its Knob FX insert plays into its own pair, the host filters it.
+    auto stock_knobbed = [&](int pad) { return stock_knob_l && pad >= 0 && pad < int(sampler_pads) && !pads[size_t(pad)].stock_direct; };
     auto out_l = [&](int pad) {
         if (keying && pad == key_pad) return key_l;
         if (knobbing && knobbed(pad)) { knob_used = true; return knob_l; }
+        if (stock_knobbed(pad)) { stock_knob_used = true; return stock_knob_l; }
         if (const int s = routed(pad); s >= 0) { sub_used |= 1u << s; return sub_l[s]; }
         return left;
     };
     auto out_r = [&](int pad) {
         if (keying && pad == key_pad) return key_r;
         if (knobbing && knobbed(pad)) return knob_r;
+        if (stock_knobbed(pad)) return stock_knob_r;
         if (const int s = routed(pad); s >= 0) return sub_r[s];
         return right;
     };
@@ -1861,6 +1981,7 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
             if (from == frames) continue;
         }
         v.sounded += frames - from;
+        if (v.draining) { drain(v, to_l, to_r, from, frames); continue; }
         if (v.zone) {
             if (!admit(v, frames - from)) continue;
             if (v.stretch) stretch(v, l, r, to_l, to_r, from, frames);
@@ -1886,7 +2007,11 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
             if (v.loop) {
                 if (v.reverse) while (v.position < v.loop_at) { v.position += span; v.wrapped = v.turned = true; }
                 else while (v.position >= v.end) { v.position -= span; v.wrapped = v.turned = true; }
-            } else if (v.reverse ? v.position < v.start : v.position >= v.end - 1) { v.pad = -1; break; }
+            } else if (v.reverse ? v.position < v.start : v.position >= v.end - 1) {
+                if (start_drain(v)) drain(v, to_l, to_r, f, frames);
+                else v.pad = -1;
+                break;
+            }
             unsigned i = unsigned(v.position);
             float frac = float(v.position - i);
             unsigned j = i + 1 < v.end ? i + 1 : v.loop ? v.loop_at : v.end - 1;
@@ -1940,7 +2065,7 @@ void SamplerEngine::render_stereo(float* left, float* right, unsigned frames) {
             bool done = own_chain ? rung || l.quiet >= uint32_t(lane_quiet_seconds * dsp::sample_rate()) : !l.fed;
             if (done) l.pad = -1;
         }
-    for (auto& v : voices) if (v.stream >= 0 && v.pad < 0) end_stream(v); // what ended this block lets its stream go
+    for (auto& v : voices) if (v.pad < 0 && (v.stream >= 0 || v.waits || v.gives)) end_stream(v); // what ended this block lets its stream go
     if (!filtered) return;
     float* io[2] {left, right};
     for (unsigned side = 0; side < 2; ++side)

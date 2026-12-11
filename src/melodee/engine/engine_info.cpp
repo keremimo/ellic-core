@@ -14,11 +14,12 @@ const EngineInfo& engine_info(EngineKind kind) {
     // Engines still to be written keep their name so a project can say what it needs.
     static const EngineInfo none {EngineKind::None, "EMPTY", false, nullptr, 0, nullptr, 0, {-1, -1, -1}, nullptr, 0};
     // The sampler's kit-wide values; each pad's own live in Track::pads.
-    static const char* const filter_types[] {"Low pass", "Band pass", "High pass"};
+    // The kit filter is one 2-pole state-variable filter: its types are named as a pad's (model/sampler.h PadFilter).
+    static const char* const filter_types[] {"LPF2", "BPF2", "HPF2"};
     static const char* const follow_hows[] {"Beats", "Tones", "Tape"};
     static const char* const pitch_hows[] {"Speed", "Stretch"};
     static const ParamInfo kit_params[] {
-        {"TUNE", -24, 24, 0, Format::Semitones, nullptr}, {"FILTER", 0, 100, 100, Format::Percent, nullptr},
+        {"TUNE", -24, 24, 0, Format::Semitones, nullptr}, {"CUTOFF", 0, 100, 100, Format::Percent, nullptr},
         {"RESO", 0, 100, 10, Format::Percent, nullptr}, {"DECAY", 0, 100, 100, Format::Percent, nullptr},
         {"KIT VOL", 0, 127, 100, Format::Level, nullptr},
         {"TYPE", 0, 2, 0, Format::Choice, filter_types}, {"FOLLOW", 0, 1, 0, Format::Switch, nullptr},
@@ -57,7 +58,7 @@ const EngineInfo& engine_info(EngineKind kind) {
         p[PressureOut] = {"PRESSURE", 0, 2, PressurePoly, Format::Choice, pressure_outs};
         p[Bend] = {"BEND", -64, 63, 0, Format::Number, nullptr};
         p[Delay] = {"DELAY", -50, 50, 0, Format::Ms, nullptr};
-        p[AudioIn] = {"INPUT", 0, AudioCount - 1, AudioNone, Format::Choice, audio_ins};
+        p[AudioIn] = {"SOURCE", 0, AudioCount - 1, AudioNone, Format::Choice, audio_ins}; // the socket, as Record's and an audio track's SOURCE
         p[AudioMonitor] = {"MONITOR", 0, 1, 1, Format::Switch, nullptr};
         p[AudioLevel] = {"LEVEL", 0, 127, 100, Format::Level, nullptr};
         p[SysexOnLoad] = {"ON LOAD", 0, 1, 0, Format::Switch, nullptr};
@@ -133,11 +134,12 @@ const StageGroups& stage_groups(EngineKind kind) {
     using P = StagePicture;
     constexpr int8_t _ = -1;
     // A kit, on the last pad hit: B1 the sample (trim, layers, tune, its envelope), B2 how it plays (as
-    // the sampler pages, shell/sampler_map.h) and the pad's colour, B3 where it goes (mix, sends) and its filters.
+    // the sampler pages, shell/sampler_map.h) and the pad's colour, B3 where it goes (mix, sends, the pad's own effect
+    // chain) and its filters (F4-B, 2026-12-09: one FILTER page, the pad's filter on K1-K3 and the kit's on Shift + K).
     static const StageGroups kit {{{
         {{{{"TRIM", K::Trim, P::Wave}, {"LAYERS", K::Layers, P::Wave}, {"TUNE", K::Tune, P::Wave}, {"AMP ENV", K::AmpEnv, P::Wave}}}, 4},
         {{{{"PLAY", K::Play, P::Wave}, {"COLOUR", K::Colour, P::Colours}, {"FOLLOW", K::Follow, P::Wave}, {"CLOUD", K::Cloud, P::Wave}}}, 4},
-        {{{{"MIX", K::PadMix, P::Wave}, stage_sends, {"FILTER", K::Filter, P::Wave}, {"FILT ENV", K::FiltEnv, P::Wave}, {"KIT FILT", K::KitFilter, P::Wave}}}, 5},
+        {{{{"MIX", K::PadMix, P::Wave}, stage_sends, stage_fx, {"FILTER", K::Filter, P::Wave}, {"FILT ENV", K::FiltEnv, P::Wave}}}, 5},
     }}};
     // MIDI: B1 where the notes go, bank and program, three controllers; B2 the arp and chord; B3 EDIT, the Edit page's
     // every page (slots, the drum map, expression, audio in, SysEx).
@@ -239,6 +241,7 @@ std::string decibels(int level) {
 }
 
 float time_seconds(int value) { return 0.001f * std::pow(10000.0f, std::clamp(value, 0, 100) / 100.0f); }
+float time_seconds_at(float value) { return 0.001f * std::pow(10000.0f, std::clamp(value, 0.0f, 100.0f) / 100.0f); }
 float rate_hertz(int value) { return 0.05f * std::pow(600.0f, std::clamp(value, 0, 100) / 100.0f); }
 
 Shown show(const ParamInfo& p, int v) {
@@ -271,6 +274,7 @@ Shown show(const ParamInfo& p, int v) {
     case Format::Program: return {v ? std::to_string(v) : "Off", ""};
     case Format::CcNumber: return {std::to_string(v), ""};
     case Format::Sweep: return {v == 0 ? std::string("Off") : (v < 0 ? "LP " : "HP ") + std::to_string(std::abs(v)), ""};
+    case Format::Ratio: return {std::to_string(v) + ":1", ""};
     case Format::MidiSlot: {
         using namespace midi_track;
         switch (slot_kind(v)) {

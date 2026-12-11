@@ -3,7 +3,9 @@
 ## The core
 
 ellic-core: Copyright (c) 2026 Kerem Kilic (Ellic Studio), MIT (`LICENSE`).
-Every source file here is Ellic Studio's own. Melodee's engines, sequencer
+Every source file here is Ellic Studio's own, except RapidJSON's code in
+`src/melodee/shell/rapidjson_dtoa.h` and the filter-design code in
+`src/melodee/engine/stock_akai.cpp` (DSPFilters, below). Melodee's engines, sequencer
 and effects are written for this project; no Melodee firmware or DSP source
 is in it. `src/melodee/dsp/sinc.h` and `src/melodee/engine/spsc_queue.h`
 are copies of Ellic Studio's own sample-base code, relicensed here.
@@ -29,3 +31,21 @@ that include JUCE written without it:
 `src/melodee/shell/mpc3_template.json` is a project MPC 3 saved, cut down by
 `tools/mpc3_template.py` to empty tracks, one pad and MPC 3's own settings,
 so that an export opens in MPC 3. It holds no samples, names or notes.
+
+## RapidJSON
+
+`src/melodee/shell/rapidjson_dtoa.h` is RapidJSON's double to text (Grisu2
+and Prettify, from `include/rapidjson/internal/dtoa.h`, `diyfp.h`,
+`ieee754.h`, `itoa.h` and `clzll.h`), so that `shell/xpj_document` spells a
+number as the MPC Sample app's RapidJSON writer does. RapidJSON: Copyright
+(C) 2015 THL A29 Limited, a Tencent company, and Milo Yip, MIT. Its notice is
+kept in the file.
+
+## DSPFilters
+
+The Vintage filters in `src/melodee/engine/stock_akai.cpp` (AkaiCascade and
+AkaiSection: the Chebyshev II low pass, the low-pass transform, the cascade,
+the RBJ low pass and band shelf, the direct form II) follow Vinnie Falco's
+DSPFilters (https://github.com/vinniefalco/DSPFilters), which the stock MPC
+Sample app's insert-effect library builds them with. DSPFilters: Copyright
+(c) 2009 by Vinnie Falco, MIT. Its notice is kept in the file.

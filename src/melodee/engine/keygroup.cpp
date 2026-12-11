@@ -232,12 +232,7 @@ double keygroup_seconds(double value) { return 0.001 * std::pow(100000.0, std::c
 double keygroup_decibels(double value) { return value > 0 ? 20 * std::log10(value) : -96.0; }
 
 // Volume on the MPC's curve: squared, 1.0 at +6 dB, 0.7079 at 0 dB (sampler.h's levels).
-uint8_t mpc_level(double value) {
-    if (value <= 0) return 0;
-    double db = 40 * std::log10(value) + level_top_db;
-    if (db >= 0) return uint8_t(std::clamp(std::lround(100 + db / level_top_db * 27), 100l, 127l));
-    return uint8_t(std::clamp(std::lround(100 * std::pow(10.0, db / 37)), 1l, 100l));
-}
+uint8_t mpc_level(double value) { return level_of_volume(value); }
 
 int8_t mpc_pan(double value) { return int8_t(std::clamp(std::lround((value - 0.5) * 100), -50l, 50l)); }
 
@@ -246,6 +241,32 @@ uint8_t mpc_slice_hit(bool active, double value, bool relative) {
     if (!active || relative || !(value >= 0)) return 0;
     return uint8_t(std::min<long>(std::lround(std::min(value, 1.0) * 127), long(max_slices)) + 1);
 }
+
+// -trunc(percent x 99.99), in whole numbers: percent x 100 - 1 from 1 to 100 %.
+int mpc_offset_value(unsigned percent) {
+    const int p = int(std::min(percent, 100u));
+    return p ? -(p * 100 - 1) : 0;
+}
+uint8_t mpc_offset(double value) {
+    if (!(value < 0)) return 0;
+    return uint8_t(std::clamp(std::lround(-value / 99.99), 0l, 100l));
+}
+
+int mpc_link_value(unsigned pad, unsigned link) {
+    return link >= 1 && link <= 16 ? int(pad / 16 * 16 + link) : 0;
+}
+uint8_t mpc_link(double value, unsigned pad) {
+    const long v = std::lround(value) - long(pad / 16 * 16);
+    return v >= 1 && v <= 16 ? uint8_t(v) : 0;
+}
+
+double mpc_tune_modifier(int semitones) { return mpc_float(0.5 + semitones / 240.0); }
+int8_t mpc_tune_semitones(double value) {
+    if (!(value >= 0)) return 0;
+    return int8_t(std::clamp(std::lround((std::min(value, 1.0) - 0.5) * 240), -120l, 120l));
+}
+
+double mpc_float(double value) { return double(float(value)); }
 
 // The MPC's filter table, thirty types, as the pad's: a one-pole as the pad's two-pole kind.
 PadFilter mpc_filter(int type) {

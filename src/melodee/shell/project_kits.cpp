@@ -125,4 +125,29 @@ std::array<uint8_t, sampler_banks> kit_bank_pads(const Track& kit) {
     return count;
 }
 
+KitImport import_banks(const BankSet& from, const std::array<int8_t, sampler_banks>& pick, bool whole, Track& into,
+                       const std::function<int(const SampleRef&)>& slot_for) {
+    KitImport result;
+    for (unsigned b = 0; b < sampler_banks; ++b) {
+        const int want = whole ? int(b) : pick[b];
+        if (want < 0) continue;
+        const BankFile* bank = nullptr;
+        for (const auto& e : from.banks) if (e.from == want) { bank = &e.bank; break; }
+        if (!bank) {
+            if (whole) import_bank(BankFile {}, b, into, slot_for); // a bank the file does not hold: emptied
+            continue;
+        }
+        auto r = import_bank(*bank, b, into, slot_for);
+        result.pads += r.pads; result.missing += r.missing;
+    }
+    into.drop_stale_trims();
+    return result;
+}
+
+std::array<uint8_t, sampler_banks> bank_set_pads(const BankSet& set) {
+    std::array<uint8_t, sampler_banks> count {};
+    for (const auto& e : set.banks) count[e.from % sampler_banks] = uint8_t(e.bank.used());
+    return count;
+}
+
 } // namespace melodee

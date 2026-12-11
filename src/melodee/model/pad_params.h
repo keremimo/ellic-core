@@ -44,7 +44,7 @@ inline PadParamRange pad_param_range(PadParam p) {
     switch (p) {
     case PadParam::Level: return {0, 127};
     case PadParam::Pitch: return {-24, 24};
-    case PadParam::Fine: return {-50, 50};
+    case PadParam::Fine: return {-90, 90}; // the stock app's Fine Tune range
     case PadParam::Pan: return {-50, 50};
     default: return {0, 100};
     }

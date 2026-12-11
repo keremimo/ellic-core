@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 #pragma once
 #include "melodee/engine/engine_host.h"
+#include "melodee/engine/pad_flatten.h"
 #include "melodee/model/print.h"
 #include <cstdint>
 #include <functional>
@@ -84,8 +85,10 @@ struct PadAudio {
     int64_t loop_at = -1;           // a loop's: the frame its kept turn starts on; -1 none
     std::string error;              // empty: made
 };
+// `gain`: times what the kit gives; `fixed_tail` (the stock app's Resample Pad): exactly that many device frames kept
+// after its voices end (to the block), quiet or not, with no fade; -1 Melodee's (until quiet, `most_tail` at most).
 PadAudio render_pad(EngineHost& host, unsigned track, unsigned pad, const PadSound& sound, uint64_t cloud_hold, uint64_t most,
-                    float most_tail, const std::function<bool()>& keep_going = {});
+                    float most_tail, const std::function<bool()>& keep_going = {}, float gain = flatten_gain, int64_t fixed_tail = -1);
 
 // The frames of a pass at the model rate, as render_print() counts a pass at the device's (for PrintRecord::pass).
 uint32_t model_frames_of(uint64_t device_frames, float rate);

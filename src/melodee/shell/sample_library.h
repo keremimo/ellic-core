@@ -77,6 +77,7 @@ struct LoadedSample {
     BeatGrid beats;          // its own tempo and beats, for Chop's Beats type
     AutoRead autos;          // what Chop's Auto type reads of its sound (engine/auto_chop.h)
     int8_t root = root_unread; // its note (SampleRef::root): a pitch class or root_none; root_unread until it is found
+    int8_t cents = 0;          // how far off that note it sits (SampleRef::cents), -50 .. 50
     bool ready = false;
     // A multisampled instrument: no frames of its own, so nothing to trim or chop.
     bool instrument = false;
@@ -189,12 +190,14 @@ public:
     void service(Hardware& hardware);
 
     // MIDI thread (parity phase 6, shell/sample_capture.cpp). Audio Recall:
-    // the ring's last 25 s (from the first sound) into slot `slot`, as
+    // the ring's last stretch (cut as `options` say) into slot `slot`, as
     // Samples/Recorded/RECALL n.wav. A render of the mix the engine host is
     // about to play: into slot `slot` (Resample, Samples/Recorded/RESAMPLE
     // n.wav), or straight into Melodee/Mixdowns/<name>.wav on the card (the
     // song). `frames`: how long it should run, to make room up front.
     bool recall(unsigned slot, const RecallOptions& options) { return recalls.push({uint16_t(slot), options}); }
+    // MIDI thread: Settings' Recall length, in seconds; the service thread makes the ring for it (keep_recall()).
+    void recall_length(uint32_t seconds) { recall_seconds.store(seconds, std::memory_order_relaxed); }
     // Roadmap P4: a mixdown's file as 32-bit float (bits 32) or integer PCM (24, 16: dithered); stems beside it (each
     // track and bus the engine host's StemRing takes, as Melodee/Stems/<name>/NN <stem>.wav, the mix as Mix.wav), and
     // its pad stems (StemRing::pads()): pad stem n as Melodee/Stems/<name>/<pad_paths[n]>.wav, the kit's pads in a
@@ -208,6 +211,10 @@ public:
         std::array<std::array<char, 24>, StemRing::stem_count> stem_names {};
         std::array<std::array<char, 72>, StemRing::pad_most> pad_paths {};
         std::array<uint8_t, StemRing::pad_most> pad_tracks {}; // each pad stem's track (its delay: StemRing::pad_delay)
+        // A mixdown into a file of the app's own (the stock app's Export, sample-purist's Purist): its whole path (a file
+        // there replaced), `lead` silent frames first, integer PCM not dithered. Empty: Melodee/Mixdowns' free name.
+        char path[240] {};
+        uint32_t lead = 0;
     };
     bool render(const Render& job) { return renders.push(job); }
     StemRing* stem_ring(); // MIDI thread: made the first time stems are wanted, kept after
@@ -236,6 +243,17 @@ public:
     // <dir>/Loop N.wav for the loops in `mask` (the others' files go), or read back into the Looper.
     struct LoopCommit { uint16_t slot = 0; uint8_t loop = 0; };
     bool commit_loop(const LoopCommit& job) { return commits.push(job); }
+    // D13-A, COMMIT into an audio track's pattern: a commit to `copy_slot` copies the loop's frames (at the loop's own
+    // rate) for the MIDI thread, which takes them with loop_copied() and has them written as a take. `error`: none.
+    static constexpr uint16_t copy_slot = 0xffff;
+    struct LoopCopy { uint8_t loop = 0; unsigned rate = 44100; std::vector<float> left, right; std::string error; };
+    bool loop_copied(LoopCopy& out) {
+        std::lock_guard<std::mutex> held(loop_lock);
+        if (loop_copies.empty()) return false;
+        out = std::move(loop_copies.front());
+        loop_copies.pop_front();
+        return true;
+    }
     struct LoopFiles { bool save = true; std::string dir; uint8_t mask = 0; std::array<LoopTrack, loop_tracks> loops {}; };
     void loop_files(LoopFiles job);
     bool loops_busy() const; // loop files still being written (leaving waits)
@@ -258,6 +276,8 @@ public:
     Measure measure(unsigned n) const;
     // Slot n's note (LoadedSample::root) once the file at `path` is read there, else root_unread.
     int8_t root_of(unsigned n, const char* path) const;
+    // Slot n's cents off its note (LoadedSample::cents) once the file at `path` is read there, else 0.
+    int8_t cents_of(unsigned n, const char* path) const;
     // MIDI thread: where the pads on slot `n`'s long sample start, end and loop (44.1 kHz frames), for its chunks
     // there to be held, so a hit sounds at once (shell/stream_holds.h). Those before are let go. Kept for the slot
     // across reloads (SD card access) until asked again.
@@ -358,6 +378,7 @@ private:
         BeatGrid beats;
         AutoRead autos;
         int8_t root = root_none;
+        int8_t cents = 0;
         std::vector<float> peaks; // Shown::peaks
     };
     std::vector<ShapeRead> shapes_read; // under loaded_lock
@@ -423,6 +444,9 @@ private:
     SpscQueue<4, RecallJob> recalls;
     SpscQueue<4, Render> renders;
     void save_recall(const RecallJob& job);
+    std::atomic<uint32_t> recall_seconds {RecallRing::default_seconds};
+    uint32_t recall_refused = 0; // a length memory had no room for (told once), 0 none
+    void keep_recall();
     void drain_render();
     // Stems: the job asked for, the one running, and what came of the last (under `lock`).
     SpscQueue<2, StemsRequest> stems_wanted;
@@ -445,6 +469,7 @@ private:
     struct Waiting { bool on = false; LoopCommit job; unsigned passes = 0; };
     Waiting committing;
     mutable std::mutex loop_lock;
+    std::deque<LoopCopy> loop_copies; // D13-A: copied for the MIDI thread (under loop_lock)
     std::vector<LoopFiles> loop_jobs;
     LoopFiles loop_job;
     bool loop_job_on = false;

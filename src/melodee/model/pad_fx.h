@@ -20,6 +20,9 @@ struct FlexSettings {
     uint8_t mode = 0;       // K1: 0 One Shot, 1 Loop
     uint8_t mix = 100;      // K3: 0..100
     bool quantize = true;   // B3: effects start on the next sixteenth
+    // The pad picked last, 1..16 (0: none since the project was read), for an MPC project's Flex Beat Player, as the
+    // stock app writes it (shell/mpc_project_save.h). Kept in a project file's FLXP only when set (Melodee sets none).
+    uint8_t pad = 0;
 };
 
 } // namespace melodee
