@@ -181,6 +181,19 @@ void read_pad4(Reader& r, PadSound* pads, unsigned count) {
     pad.beats = uint8_t(std::min(max_pad_beats, r.u8()));
     pad.gain = int16_t(std::clamp(r.i16(), -2000, 6000));
 }
+// The note of the part a pad plays (PadSound::note), of its region as the file has it: PNOT, and a bank's BNOT.
+bool keeps_note(const PadSound& pad) { return pad.used() && pad.note.keyed && pad.part_noted(); }
+void write_note(Writer& w, unsigned n, const PadSound& pad) { w.u8(n); w.u8(uint8_t(pad.note.root)); w.u8(uint8_t(pad.note.cents)); }
+void read_note(Reader& r, PadSound* pads, unsigned count) {
+    const unsigned n = r.u8();
+    const int root = int8_t(r.u8()), cents = int8_t(r.u8());
+    if (!r.ok || n >= count) return;
+    pads[n].part_moved();
+    if (root < root_none || root > 11) return; // found again
+    pads[n].note.root = int8_t(root);
+    pads[n].note.cents = root < 0 ? cents_unread : int8_t(std::clamp(cents, -50, 50));
+}
+
 // A kit pad's layers (roadmap P3), in LAYR: how a hit picks, layer 1's
 // velocities, then layers 2-4, or up to the last one set past them (2-8), as
 // they are set. Builds of four layers read the first four; older ones skip the section
@@ -688,6 +701,16 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         at = w.begin("PCOL");
         w.u8(t); w.u8(used);
         for (unsigned n = 0; n < sampler_pads; ++n) if (tr.pads[n].used() && tr.pads[n].colour) { w.u8(n); w.u32(tr.pads[n].colour); }
+        w.end(at);
+    }
+    for (unsigned t = 0; t < track_count; ++t) { // the notes of the parts pads play: pad, root, cents (PadSound::note)
+        const auto& tr = project.tracks[t];
+        unsigned noted = 0;
+        for (const auto& pad : tr.pads) noted += keeps_note(pad);
+        if (!noted) continue;
+        at = w.begin("PNOT");
+        w.u8(t); w.u8(noted);
+        for (unsigned n = 0; n < sampler_pads; ++n) if (keeps_note(tr.pads[n])) write_note(w, n, tr.pads[n]);
         w.end(at);
     }
     for (unsigned t = 0; t < track_count; ++t) { // the colours kit pads' MPC kits brought (COLOUR's Kit): pad, 0xRRGGBB
@@ -1432,6 +1455,11 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                 uint32_t colour = r.u32() & 0xFFFFFF;
                 if (r.ok) project->tracks[t].pads[n % sampler_pads].colour = colour;
             }
+        } else if (name == "PNOT") { // the notes of the parts pads play; without it each plays by its sample's note
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            unsigned noted = r.u8();
+            for (unsigned k = 0; k < noted && r.ok; ++k) read_note(r, project->tracks[t].pads.data(), sampler_pads);
         } else if (name == "PKCL") { // the colours kit pads' MPC kits brought; without it COLOUR's Kit is the pad's colour while it is one of a kit
             unsigned t = r.u8();
             if (t >= track_count) continue;
@@ -2375,6 +2403,14 @@ void write_bank_parts(Writer& w, const BankFile& bank) {
         for (unsigned k = 0; k < bank_pads; ++k) if (bank.pads[k].used() && bank.pads[k].layer_cc != layer_cc_first) { w.u8(k); w.u8(bank.pads[k].layer_cc); }
         w.end(at);
     }
+    unsigned noted = 0; // as PNOT
+    for (unsigned k = 0; k < bank_pads; ++k) noted += keeps_note(bank.pads[k]);
+    if (noted) {
+        at = w.begin("BNOT");
+        w.u8(noted);
+        for (unsigned k = 0; k < bank_pads; ++k) if (keeps_note(bank.pads[k])) write_note(w, k, bank.pads[k]);
+        w.end(at);
+    }
     at = w.begin("BPFX");
     for (unsigned k = 0; k < bank_pads; ++k)
         if (bank.chains[k].count()) { w.u8(k); write_chain(w, bank.chains[k]); }
@@ -2445,6 +2481,9 @@ bool read_bank_part(const std::string& name, Reader& r, BankFile& bank) {
             unsigned n = r.u8(), cc = r.u8();
             if (r.ok && n < bank_pads) bank.pads[n].layer_cc = uint8_t(std::clamp(cc, 1u, 127u));
         }
+    } else if (name == "BNOT") {
+        unsigned noted = r.u8();
+        for (unsigned k = 0; k < noted && r.ok; ++k) read_note(r, bank.pads.data(), bank_pads);
     } else if (name == "BPFX") {
         while (r.ok && !r.done()) {
             unsigned k = r.u8();

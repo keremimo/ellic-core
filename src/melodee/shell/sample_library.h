@@ -295,6 +295,12 @@ public:
     // MIDI thread: `frame` of slot `n` pulled onto the nearest zero crossing (shell/chop.h's
     // Zero Snap); the frame itself when the slot is not loaded. Reads the audio under the lock.
     uint32_t zero_crossing(unsigned n, uint32_t frame) const;
+    // MIDI thread: the note of a part of slot `n` (44.1 kHz frames, `to` 0 its end), found on a pool thread, one at a
+    // time: false while one is on its way. part_note() gives it once; its root is root_unread when the slot held no
+    // sound to read.
+    struct PartFound { uint16_t slot = 0; uint32_t from = 0, to = 0; std::string path; int8_t root = root_unread, cents = cents_unread; };
+    bool find_part_note(unsigned n, uint32_t from, uint32_t to);
+    bool part_note(PartFound& out);
     // The same going one way (the wheel's fine edit, shell/fine_edit.cpp): the first crossing at or past `frame`.
     uint32_t zero_crossing_toward(unsigned n, uint32_t frame, int way) const;
     // Trim and Chop zoomed in (shell/zoom_view.h): slot `n`'s peaks between two frames in `columns` columns
@@ -316,6 +322,9 @@ public:
     static std::vector<std::string> internal_tops();
 
 private:
+    enum class PartSearch : uint8_t { Idle, Running, Done };
+    std::atomic<PartSearch> part_search {PartSearch::Idle};
+    PartFound part_found; // the pool thread's while Running, the MIDI thread's else
     struct Request { uint16_t slot = 0; char path[sizeof(SampleRef::path)] {}; bool find_note = true; };
     void scan();
     void make(const SampleJob& job);

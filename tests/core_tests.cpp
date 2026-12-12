@@ -10221,6 +10221,22 @@ void sample_roots() {
     CHECK(hum(57, 0.2, 2, 0.02, 0).pitch_class == 9);  // A3, two seconds of the room before and after
     CHECK(hum(53, 0.2, 0, 0, 0.15).pitch_class == 5);  // F3 over rumble
     CHECK(!hum(53, 3, 0, 0, 0).found());               // a siren
+    // A word cut out of a take, 0.31 s: it slides up and over, holds its vowel a tenth of a second and drops. Its note
+    // as a part cut by hand; as a whole file it stays a slide.
+    auto word = [&](double held) {
+        std::vector<float> x(size_t(0.31 * 44100));
+        double turn = 0;
+        for (size_t n = 0; n < x.size(); ++n) {
+            const double t = double(n) / 44100;
+            const double note = t < 0.08 ? 42 + 5 * t / 0.08 : t < 0.08 + held ? 46.3 : 46.3 - 3.3 * (t - 0.08 - held) / (0.23 - held);
+            turn += 2 * M_PI * hz(note) / 44100;
+            for (int h = 1; h <= 6; ++h) x[n] += float(0.1 * (t < 0.08 + held ? 1.0 : 0.4) * std::sin(h * turn) / (h * h));
+        }
+        return x;
+    };
+    CHECK(find_root(word(0.1), true).pitch_class == 10 && !find_root(word(0.1)).found());
+    CHECK(!find_root(word(0), true).found()); // all slide
+    CHECK(!find_root(std::vector<float>(1000), true).found() && !find_root(std::vector<float>(13000), true).found());
     // Chord stabs: a minor chord never repeats exactly, so it is read as a chord, its root where the bass is.
     auto chord = [&](std::initializer_list<int> notes) {
         std::vector<float> x(66150);
@@ -10250,6 +10266,42 @@ void sample_roots() {
     std::strcpy(project->samples.edit(2).path, "/card/Keys/Piano.sfz"); // an instrument's zones have their own
     project->samples.edit(2).root = 7;
     CHECK(root_shift(*project, 2) == 0 && root_shift(*project, no_sample) == 0);
+
+    // A pad that plays a part of its sample counts as that part's note, once its START or END was moved; one trimmed
+    // before stays on its sample's, as its project was made.
+    project->samples.edit(0).root = 7; project->samples.edit(0).frames = 40000;
+    auto& cut = kit.pads[0];
+    cut.start = 10000; cut.end = 20000;
+    CHECK(levels_root_shift(*project, kit) == -5);
+    cut.note = {10000, 20000, 10, 32, false}; // known to the tuner alone
+    CHECK(cut.part_noted() && levels_root_shift(*project, kit) == -5);
+    cut.part_moved();
+    CHECK(cut.note.keyed && cut.note.root == root_unread && levels_root_shift(*project, kit) == -5); // until it is found
+    cut.note.root = 10; cut.note.cents = 32;
+    CHECK(levels_root_shift(*project, kit) == -2 && kit_root_shift(*project, kit) == 2);
+    {   // PNOT keeps it, and BNOT in a bank; a part not moved by hand keeps none, and without the section it is the sample's
+        kit.pads[3] = cut; kit.pads[3].note.keyed = false;
+        const auto patterns = std::make_unique<PatternBank>();
+        auto file = save_project(*project, *patterns);
+        const auto back = std::make_unique<Project>();
+        const auto back_patterns = std::make_unique<PatternBank>();
+        CHECK(load_project(file, *back, *back_patterns).empty());
+        const auto& pad = back->tracks[0].pads[0];
+        CHECK(pad.note.keyed && pad.part_noted() && pad.note.root == 10 && pad.note.cents == 32 && !back->tracks[0].pads[3].note.keyed);
+        BankFile bank;
+        CHECK(load_bank(save_bank(bank_of(*project, 0, 0, "Cut")), bank) && bank.pads[0].note.root == 10 && bank.pads[0].part_noted());
+        const std::string text(file.begin(), file.end());
+        file[text.find("PNOT")] = 'X';
+        CHECK(load_project(file, *back, *back_patterns).empty() && !back->tracks[0].pads[0].note.keyed);
+        kit.pads[3] = PadSound {};
+    }
+    cut.note.root = root_none; // the part has no one note: a C, not its sample's G
+    CHECK(levels_root_shift(*project, kit) == 0);
+    cut.end = 21000; // off that part
+    CHECK(!cut.part_noted() && levels_root_shift(*project, kit) == -5);
+    cut.start = 0; cut.end = 40000; cut.part_moved(); cut.note.root = 3; // all of it: the sample's
+    CHECK(levels_root_shift(*project, kit) == -5);
+    cut.start = cut.end = 0; cut.note = {};
 
     // A KEYGROUP track of one sample in A: A3 (57) plays it as it is, the A nearest C4.
     std::strcpy(project->samples.edit(1).path, "/card/Bass A.wav");

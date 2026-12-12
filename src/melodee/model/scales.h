@@ -205,16 +205,22 @@ inline int root_shift(const Project& project, unsigned slot) {
     if (!ref.used() || ref.root < 0 || ref.instrument()) return 0;
     return ref.root > 6 ? ref.root - 12 : ref.root;
 }
+// That of a pad: its part's note where it plays a part of the sample (PadSound::note), else the sample's.
+inline int root_shift(const Project& project, const PadSound& pad) {
+    if (!pad.used()) return 0;
+    if (!pad.note.keyed || !pad.part_noted() || pad.note.root == root_unread || project.samples[pad.sample].instrument()
+        || !pad.part(project.samples[pad.sample].frames)) return root_shift(project, pad.sample);
+    return pad.note.root < 0 ? 0 : pad.note.root > 6 ? pad.note.root - 12 : pad.note.root;
+}
 // The key a KEYGROUP track plays its pad 1 at that pad's own pitch: 60, or a single sample's note nearest it
 // (EngineHost: SamplerEngine::set_keyed_root()).
 inline int keyed_root(const Project& project, const Track& track) {
     const auto& pad = track.pads[0];
-    return 60 + (track.engine == EngineKind::Keygroup && pad.used() ? root_shift(project, pad.sample) : 0);
+    return 60 + (track.engine == EngineKind::Keygroup ? root_shift(project, pad) : 0);
 }
 // That of the kit pad on 16 Levels.
 inline int levels_root_shift(const Project& project, const Track& track) {
-    const auto& pad = track.pads[track.levels_pad % sampler_pads];
-    return pad.used() ? root_shift(project, pad.sample) : 0;
+    return root_shift(project, track.pads[track.levels_pad % sampler_pads]);
 }
 // A kit's sample counts as its note (levels_root_shift(); a C without one): the semitones from it to the track's key
 // root (the project's moved by its transpose), the nearest way (−5 .. +6).

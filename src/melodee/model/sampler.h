@@ -123,6 +123,21 @@ struct PadLayer {
     bool used() const { return sample != no_sample; }
 };
 
+// SampleRef::root when no note is known: not looked for yet (its file still being read), or none (below).
+constexpr int8_t root_unread = -1, root_none = -2;
+constexpr int8_t cents_unread = -128; // SampleRef::cents of a note found by a build that did not keep cents
+
+// The note of the part of its sample a pad plays (engine/root_find.h), for a pad that plays only a part: as the
+// sample's own (SampleRef::root, cents), of the frames `start` to `end` alone. A pad moved off that part has none
+// until it is found again. `keyed`: 16 Levels, chords and a KEYGROUP track count it as the pad's note; a pad trimmed
+// before this was kept plays by its sample's note as it did, and only the tuner shows its part's. Keyed ones are kept
+// in the file (PNOT).
+struct PartNote {
+    uint32_t start = 0, end = 0;
+    int8_t root = root_unread, cents = cents_unread;
+    bool keyed = false;
+};
+
 struct PadSound {
     uint16_t sample = no_sample;  // index into Project::samples
     uint32_t start = 0, end = 0;  // frames; end 0 means the sample's end
@@ -198,6 +213,12 @@ struct PadSound {
     // Not through the stock app's Knob FX insert: the pad's own route past the drum track's submix (an .xpj's
     // mixable.audioRoute.destination other than 1: a pad Knob FX leaves out, or one Resample Pad made), for Purist.
     bool stock_direct = false;
+    PartNote note {};
+    // Plays a part of its sample, not all of it (`frames` long, 0 not known).
+    bool part(uint32_t frames = 0) const { return start || (end && (!frames || end < frames)); }
+    bool part_noted() const { return (start || end) && note.start == start && note.end == end; } // `note` is of the part it plays now
+    // Its part picked or moved by hand: its note is the pad's, once found.
+    void part_moved() { note = PartNote {start, end, root_unread, cents_unread, true}; }
     uint32_t loop_point() const { return loop_lock ? start : loop_start; }
     bool used() const { return sample != no_sample; }
     bool warped() const { return warp == warp_seq || warp >= warp_min; }
@@ -432,10 +453,6 @@ inline bool set_trim(ZoneTrims& trims, unsigned pad, unsigned zone, unsigned slo
     return true;
 }
 inline void clear_trims(ZoneTrims& trims, unsigned pad) { for (auto& t : trims) if (t.used() && t.pad == pad) t = ZoneTrim {}; }
-
-// SampleRef::root when no note is known: not looked for yet (its file still being read), or none (below).
-constexpr int8_t root_unread = -1, root_none = -2;
-constexpr int8_t cents_unread = -128; // SampleRef::cents of a note found by a build that did not keep cents
 
 struct SampleRef {
     char path[256] {};  // on the card; empty: free (255 characters: what a project file's text holds)

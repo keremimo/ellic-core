@@ -15,6 +15,7 @@ struct SampleRoot {
 };
 
 // From the sample's sides summed at 44.1 kHz (model_mono(), engine/onsets.h); its first 8 seconds are enough.
-SampleRoot find_root(const std::vector<float>& model_mono);
+// `part`: the sound is a pad's region of a sample, cut out by hand (model/region_notes.h).
+SampleRoot find_root(const std::vector<float>& model_mono, bool part = false);
 
 } // namespace melodee
