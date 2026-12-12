@@ -290,6 +290,17 @@ KeygroupTags layer_tags(const juce::var& layer, const std::string& data_folder) 
     return tags;
 }
 
+// The pads an instrument plays with it as an .xpm's SimultTarget1-4: MPC 3's simultPlayTargets value0-3, each an
+// absolute pad 1-128, or 0 for none (engine/keygroup.cpp keygroup_simult_targets()).
+void simult_tags(KeygroupTags& tags, const juce::var& instrument) {
+    const auto& simult = instrument["simultPlayTargets"];
+    if (!simult.isObject()) return;
+    for (int n = 0; n < 4; ++n) {
+        const auto key = "value" + std::to_string(n);
+        if (!simult[key.c_str()].isVoid()) tags["SimultTarget" + std::to_string(n + 1)] = std::to_string(integer(simult, key.c_str()));
+    }
+}
+
 // An instrument (a drum pad or a keygroup) as a program's <Instrument>, its layers' files in `data_folder`.
 KeygroupInstrument instrument_tags(const juce::var& instrument, int number_of, const std::string& data_folder) {
     const auto& synth = instrument["synthSection"];
@@ -329,6 +340,7 @@ KeygroupInstrument instrument_tags(const juce::var& instrument, int number_of, c
     t["FilterDecay"] = text(number(filter_env["Decay"], "value0"));
     t["FilterSustain"] = text(number(filter_env["Sustain"], "value0"));
     t["FilterRelease"] = text(number(filter_env["Release"], "value0"));
+    simult_tags(t, instrument);
     if (const auto* layers = instrument["layersv"].getArray())
         for (const auto& layer : *layers)
             if (names_file(layer)) made.layers.push_back(layer_tags(layer, data_folder));
