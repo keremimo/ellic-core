@@ -1053,6 +1053,45 @@ void pressure_lane() {
     run(690);
     CHECK(all(K::PolyPressure).empty() && all(K::ChannelPressure).empty() && all(K::NoteOn).size() == 1);
 }
+// What comes in for a MIDI track goes out on its own port and channel: a CC, pressure, and a program change by its
+// number as it came (0-127). Nothing on a track of another kind.
+void midi_track_echo() {
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    load_sound(project->tracks[0], EngineKind::Midi, 0);
+    load_sound(project->tracks[1], EngineKind::Sampler, 0);
+    project->tracks[0].params[midi_track::Port] = midi_track::UsbC;
+    project->tracks[0].params[midi_track::Channel] = 5;
+    EngineHost host;
+    host.load(*project, *bank);
+    host.set_audio_format(44100, 384);
+    std::vector<int32_t> out(256);
+    MidiOutEvent e;
+    host.render(out.data(), 128, 1);
+    while (host.take_midi(e)) {} // what the load sends
+    auto echo = [&](uint8_t track, uint16_t type, unsigned a, int b) {
+        Command c {Command::Type::MidiEcho, track, 0, type, int16_t(b)};
+        c.position = a;
+        host.send(c);
+    };
+    echo(0, 0xb0, 32, 2); // Bank Select LSB, then the program
+    echo(0, 0xc0, 0, 0);
+    echo(0, 0xc0, 127, 0);
+    echo(0, 0xd0, 90, 0);
+    echo(1, 0xc0, 9, 0);
+    std::vector<MidiOutEvent> got;
+    for (unsigned b = 0; b < 4; ++b) {
+        host.render(out.data(), 128, 1);
+        while (host.take_midi(e)) got.push_back(e);
+    }
+    using K = MidiOutEvent::Kind;
+    CHECK(got.size() == 4);
+    if (got.size() != 4) return;
+    CHECK(got[0].kind == K::Control && got[0].a == 32 && got[0].b == 2);
+    CHECK(got[1].kind == K::Program && got[1].a == 0 && got[2].kind == K::Program && got[2].a == 127);
+    CHECK(got[3].kind == K::ChannelPressure && got[3].b == 90);
+    for (const auto& one : got) CHECK(one.channel == 5 && one.dest == MidiDest::UsbC && one.track == 0);
+}
 // Flex Beat's Motion lanes (model/strip.h motion_flex, motion_flex_mix): a point picks a pad on its tick; the next
 // pass starts Empty unless the lane says otherwise, a One Shot plays its bar out, Stop and the hand take it back; both
 // are kept in the file, where a build without them drops them, and neither is printed.
@@ -14038,6 +14077,7 @@ static void* run_tests(void*) {
     audio_takes();
     motion();
     pressure_lane();
+    midi_track_echo();
     flex_lanes();
     note_mutes();
     pad_mute_lane();

@@ -32,6 +32,12 @@ uint16_t note_tracks(const MidiConfig& config, const std::array<uint8_t, track_c
 // Whether a track with its own channel listens on a device (Track::midi_in). Never the surface.
 bool track_hears(TrackMidiIn in, const std::string& driver, bool surface);
 
+// Whether a Program Change on `channel` launches a scene (Receive program change: Scene, on MIDI Config's port and In
+// channel). It then goes no further; any other reaches the tracks note_tracks() gives, and a MIDI track sends it on.
+inline bool program_launches(const MidiConfig& config, unsigned channel, bool config_port) {
+    return config_port && config.program_change == program_sequence && (!config.in_channel || config.in_channel == channel);
+}
+
 // Remote (MIDI Config's Remote rows): what a CC does. Track: select `index`; Pattern: launch `index` on the selected
 // track; Scene: launch scene `index`; Play: play, or stop while playing; Record: as Seq Record. None: not a remote CC
 // (it goes on to the tracks), or a value past the end or a transport CC let go (Ignored: taken, nothing done).

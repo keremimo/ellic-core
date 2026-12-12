@@ -774,6 +774,7 @@ void EngineHost::apply(const Command& c) {
                             uint8_t(c.value & 0x7f), 0, frame_now + block_at};
             if (c.index == 0xa0) e.kind = MidiOutEvent::Kind::PolyPressure;
             else if (c.index == 0xd0) { e.kind = MidiOutEvent::Kind::ChannelPressure; e.b = e.a; }
+            else if (c.index == 0xc0) e.kind = MidiOutEvent::Kind::Program;
             else if (c.index != 0xb0) break;
             e.dest = midi_track::dest_of(slot.base[midi_track::Port]); e.track = c.track % track_count;
             emit(e);
