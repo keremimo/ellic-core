@@ -240,9 +240,10 @@ constexpr float held = 0.8f;         // the share of its clear sound, by power, 
 // at least on the note. First as the other reads hear it; then a syllable or a chopped word, whose pitch holds for a
 // tenth of a second between slides, in windows half as long. That is for a part of a sample someone cut out alone
 // (a whole phrase or drum loop would hold a note by chance), and little of the sound need be clear: the slide into a
-// word's vowel is often its loudest.
-struct VoiceRead { unsigned length, hop; float least, counted; unsigned held_windows; };
-constexpr VoiceRead long_voice {window, hop, clear, counted, 6}, part_voice {window / 2, window / 8, 0.75f, 0.15f, 8};
+// word's vowel is often its loudest. There each window counts by how clearly it repeats too (`by_clarity`): a loud slide
+// that barely does would outweigh the vowel.
+struct VoiceRead { unsigned length, hop; float least, counted; unsigned held_windows; bool by_clarity; };
+constexpr VoiceRead long_voice {window, hop, clear, counted, 6, false}, part_voice {window / 2, window / 16, 0.75f, 0.15f, 16, true};
 
 // The note a voice holds where no other read finds one: the rumble under a voice taken off, each window counted by
 // its power, so the pauses weigh next to nothing, and the middle of where its pitch wanders taken as the note.
@@ -266,7 +267,7 @@ SampleRoot voice_root(const std::vector<float>& x, const VoiceRead& read) {
     struct Sung { float note, power; };
     std::vector<Sung> sung;
     std::vector<float> nsdf;
-    double all = 0, pitched = 0;
+    double all = 0, pitched = 0, heard_all = 0;
     const unsigned step = (count + most_windows * 2 - 1) / (most_windows * 2);
     for (unsigned w = 0; w < count; w += step) {
         if (power[w] <= 0 || power[w] < least) continue;
@@ -274,7 +275,9 @@ SampleRoot voice_root(const std::vector<float>& x, const VoiceRead& read) {
         const Heard heard = window_pitch(&x[size_t(w) * read.hop], buffer, twiddle, nsdf, read.length, read.least);
         if (heard.hz < voice_lowest_hz || heard.hz > voice_highest_hz) continue;
         pitched += power[w];
-        sung.push_back({69.0f + 12.0f * std::log2(heard.hz / 440.0f), power[w]});
+        const float counts = read.by_clarity ? power[w] * (heard.clarity - read.least) : power[w];
+        heard_all += counts;
+        sung.push_back({69.0f + 12.0f * std::log2(heard.hz / 440.0f), counts});
     }
     if (sung.empty() || pitched < read.counted * all) return {};
     // The pitch most of the sound lies around, then the mean there.
@@ -291,7 +294,7 @@ SampleRoot voice_root(const std::vector<float>& x, const VoiceRead& read) {
         }
         if (near > most) { most = near; mean = centre.note + sum / near; windows = n; }
     }
-    if (windows < read.held_windows || most < held * pitched) return {}; // a phrase, a glide, a hit
+    if (windows < read.held_windows || most < held * heard_all) return {}; // a phrase, a glide, a hit
     const double nearest = std::round(mean);
     SampleRoot out;
     out.pitch_class = int((long(nearest) % 12 + 12) % 12);
