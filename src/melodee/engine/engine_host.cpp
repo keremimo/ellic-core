@@ -59,7 +59,7 @@ EngineHost::EngineHost(bool lean, unsigned delay_blocks)
     for (unsigned t = 0; t < track_count; ++t) {
         slots[t].sampler.set_pad_effects(&(*pad_fx)[t]); slots[t].sampler.set_pager(&pager);
         slots[t].print.set_pager(&pager); // freeze plan F2b
-        slots[t].audio.player.set_pager(&pager); // freeze plan F3
+        slots[t].audio.player.set_pager(&pager); slots[t].audio.player.set_turn(t); // freeze plan F3
         slots[t].plugin.set_pool(&pool);   // its performance knobs' echo and reverb (engine/macros.h)
         slots[t].print_l = print_frames->data() + 2 * block * t;
         slots[t].print_r = slots[t].print_l + block;

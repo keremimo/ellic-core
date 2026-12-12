@@ -8933,6 +8933,205 @@ void audio_warp() {
     CHECK(std::fabs(up.hz - 524.4) < 8 && std::abs(int(up.length) - int(frames * 4 / 5)) < int(rate * 0.07f));
 }
 
+// Issue 174: a stretched clip sounds as clean as the same file stretched on a pad. Held notes keep to themselves (no
+// beating where windows meet), each hit plays once, whole and on its time, the first one too; at its own tempo it is
+// the file itself; a tempo moved as it plays goes on without a step, in its place.
+namespace {
+std::vector<float> play_clip(const std::vector<float>& x, unsigned tempo, float device, bool warp = true, float pitch = 1,
+                             const std::function<void(RegionPlayer&, const RegionClip&, size_t)>& each = {}) {
+    AudioPack pack;
+    const unsigned part = pack.hold_take(x, x, 44100);
+    RegionClip& clip = pack.add(0);
+    clip.take = pack.takes[part].get(); clip.frames = uint32_t(x.size()); clip.resident = true;
+    clip.tempo = 1200; clip.warp = warp; clip.pitch = pitch;
+    RegionPlayer player;
+    player.set_tempo(tempo);
+    player.follow(&clip, 0, true, true, device);
+    std::vector<float> out;
+    while (player.sounding() && out.size() < x.size() * 3) {
+        if (each) each(player, clip, out.size());
+        float l[128] {}, r[128] {};
+        player.render(l, r, 128);
+        out.insert(out.end(), l, l + 128);
+    }
+    return out;
+}
+
+// What is left of `y` with the tones at `hz` fitted out of it, 100 ms at a time, against them, in dB.
+double clean_db(const std::vector<float>& y, const std::vector<double>& hz, double rate, size_t from, size_t to) {
+    const size_t span = size_t(rate / 10), m = hz.size() * 2;
+    double kept = 0, rest = 0;
+    auto wave = [&](size_t f, size_t k) { const double p = 2 * M_PI * hz[k / 2] * double(f) / rate; return k & 1 ? std::cos(p) : std::sin(p); };
+    for (size_t at = from; at + span <= std::min(to, y.size()); at += span) {
+        std::vector<std::vector<double>> a(m, std::vector<double>(m + 1));
+        for (size_t f = at; f < at + span; ++f)
+            for (size_t i = 0; i < m; ++i) {
+                for (size_t j = 0; j < m; ++j) a[i][j] += wave(f, i) * wave(f, j);
+                a[i][m] += wave(f, i) * y[f];
+            }
+        for (size_t i = 0; i < m; ++i) {
+            const double d = a[i][i];
+            for (auto& v : a[i]) v /= d;
+            for (size_t o = 0; o < m; ++o) if (o != i) { const double q = a[o][i]; for (size_t j = 0; j <= m; ++j) a[o][j] -= q * a[i][j]; }
+        }
+        for (size_t f = at; f < at + span; ++f) {
+            double s = 0;
+            for (size_t i = 0; i < m; ++i) s += a[i][m] * wave(f, i);
+            kept += s * s; rest += (y[f] - s) * (y[f] - s);
+        }
+    }
+    return 10 * std::log10(kept / (rest + 1e-20));
+}
+
+// A card for the pager: a chunk's frames are there while it is pinned, and loud rubbish once it is not.
+struct PinnedCard {
+    std::vector<float> file, memory;
+    unsigned chunks = 0;
+};
+PinnedCard* pinned_card = nullptr;
+bool card_pin(const void* address, size_t bytes, bool lock) {
+    auto& card = *pinned_card;
+    const size_t at = size_t(static_cast<const float*>(address) - card.memory.data()), n = bytes / sizeof(float);
+    if (lock) { std::copy_n(card.file.begin() + long(at), n, card.memory.begin() + long(at)); ++card.chunks; }
+    else std::fill_n(card.memory.begin() + long(at), n, 1e6f);
+    return true;
+}
+}
+
+void audio_warp_clean() {
+    const double file = 44100;
+    const size_t frames = 44100 * 4;
+    auto tones = [&](const std::vector<double>& hz, double level) {
+        std::vector<float> x(frames);
+        for (size_t f = 0; f < frames; ++f) { double s = 0; for (size_t k = 0; k < hz.size(); ++k) s += std::sin(2 * M_PI * hz[k] * double(f) / file + double(k)); x[f] = float(level * s); }
+        return x;
+    };
+    const std::vector<double> chord {220.3, 277.6, 330.1, 441.2}, high {6001};
+    const auto held = tones(chord, 0.15), bright = tones(high, 0.5);
+    std::vector<float> clicks(frames, 0.0f); // off any grid, the first on the first frame
+    std::vector<size_t> hits {0};
+    for (size_t at = 9261; at + 4410 < frames; at += 8247) hits.push_back(at);
+    for (size_t at : hits) for (unsigned n = 0; n < 88; ++n) clicks[at + n] = float(0.8 * std::exp(-double(n) / 20) * std::cos(n * 0.5));
+    for (float device : {44100.0f, 48000.0f})
+        for (unsigned tempo : {960u, 1080u, 1320u, 1500u}) {
+            const double ratio = tempo / 1200.0;
+            const size_t from = size_t(device * 0.2), to = size_t(3.8 / ratio * device);
+            CHECK(clean_db(play_clip(held, tempo, device), chord, device, from, to) > 22);  // 10 to 21 before
+            CHECK(clean_db(play_clip(bright, tempo, device), high, device, from, to) > 18); // 14 before
+            const auto y = play_clip(clicks, tempo, device);
+            std::vector<size_t> heard; // where a click rises, 10 ms or more from the last
+            for (size_t f = 0; f < y.size(); ++f) if (std::fabs(y[f]) > 0.2f && (heard.empty() || f - heard.back() > size_t(device * 0.01f))) heard.push_back(f);
+            CHECK(heard.size() == hits.size()); // each once
+            for (size_t k = 0; k < hits.size(); ++k) {
+                const double due = double(hits[k]) / file / ratio * device;
+                CHECK(std::fabs(double(heard[k]) - due) < device * 0.001); // up to 12 ms off before
+                float peak = 0;
+                for (size_t f = heard[k]; f < heard[k] + 40; ++f) peak = std::max(peak, std::fabs(y[f]));
+                CHECK(peak > 0.66f && peak < 0.9f); // 0.8 in the file; the first was faded in over 30 ms
+            }
+        }
+
+    // At its own tempo: the file, as with Warp off, to the bit.
+    for (float device : {44100.0f, 48000.0f}) CHECK(play_clip(held, 1200, device) == play_clip(held, 1200, device, false));
+    CHECK(play_clip(held, 1200, 44100)[20000] == held[20000]);
+
+    // The tempo moved as it plays, from its own (read straight) up and back and down: no step, and the clicks after it in place.
+    {
+        auto moves = [](RegionPlayer& player, const RegionClip&, size_t at) {
+            player.set_tempo(at < 128 * 200 ? 1200 : at < 128 * 400 ? 1500 : at < 128 * 600 ? 1200 : 1000);
+        };
+        double into = 0;
+        auto follow = [&](RegionPlayer& player, const RegionClip& clip, size_t at) {
+            moves(player, clip, at);
+            const unsigned tempo = at < 128 * 200 ? 1200 : at < 128 * 400 ? 1500 : at < 128 * 600 ? 1200 : 1000;
+            player.follow(&clip, into / (tempo / 1200.0), false, false, 44100); // the pattern's place at the tempo now
+            into += 128 * tempo / 1200.0;
+        };
+        const auto sine = tones({441.0}, 0.5);
+        const auto y = play_clip(sine, 1200, 44100, true, 1, follow);
+        float step = 0;
+        for (size_t f = 1; f < size_t(128 * 900); ++f) step = std::max(step, std::fabs(y[f] - y[f - 1]));
+        CHECK(step < 0.5f * 2 * dsp::pi * 441 / 44100 * 1.1f);
+        into = 0;
+        const auto z = play_clip(clicks, 1200, 44100, true, 1, follow);
+        auto place = [](double at) { // of a frame of the file, in what plays
+            const double a = 128 * 200, b = a + 128 * 200 * 1.25, c = b + 128 * 200;
+            return at < a ? at : at < b ? a + (at - a) / 1.25 : at < c ? a * 2 + (at - b) : a * 3 + (at - c) * 1.2;
+        };
+        for (size_t at : hits) {
+            const size_t due = size_t(place(double(at)));
+            CHECK(peak_of(z, due > 60 ? due - 60 : 0, due + 60) > 0.6f);
+        }
+    }
+
+    // Streamed, it reads only what is pinned: the same as held in memory while the pager keeps up, from the top or from
+    // inside (just past a chunk's start, where what lies before is not pinned), faster, slower, pitched up, a few frames
+    // at a time; left behind it is silent, counted, and comes back in its place.
+    for (unsigned tempo : {960u, 1500u, 2400u}) for (float pitch : {1.0f, 1.5f}) for (bool inside : {false, true}) {
+        PinnedCard card;
+        const uint32_t total = 12 * stream_chunk;
+        card.file.resize(total); card.memory.assign(total, 1e6f);
+        for (uint32_t f = 0; f < total; ++f) card.file[f] = float(0.2 * std::sin(f * 0.031) + 0.2 * std::sin(f * 0.047)) + (f % 9000 < 60 ? 0.5f : 0.0f);
+        pinned_card = &card;
+        ZonePart part;
+        part.left = part.right = card.memory.data();
+        part.rate = 44100; part.total = total;
+        part.pins.assign(total / stream_chunk, 0);
+        part.frames.store(total);
+        AudioPack pack;
+        const unsigned whole = pack.hold_take(card.file, card.file, 44100);
+        auto clip_of = [&](ZonePart* take, unsigned pattern) -> RegionClip& {
+            RegionClip& c = pack.add(pattern);
+            c.take = take; c.offset = 700; c.frames = total - 1700; c.tempo = 1200; c.warp = true; c.pitch = pitch;
+            return c;
+        };
+        RegionClip &streamed = clip_of(&part, 0), &memory = clip_of(pack.takes[whole].get(), 1);
+        memory.resident = true;
+        StreamPager pager(card_pin);
+        if (!inside) { CHECK(pager.hold(part, streamed.offset, 44100)); streamed.held = 44100; }
+        RegionPlayer a, b;
+        a.set_pager(&pager);
+        const double into = inside ? (3.0 * stream_chunk + 5 - streamed.offset) / (tempo / 1200.0) : 0;
+        for (auto* p : {&a, &b}) { p->set_tempo(tempo); p->follow(p == &a ? &streamed : &memory, into, !inside, true, 44100); }
+        while (pager.pump()) {}
+        const unsigned runs[] {23, 105, 128, 1, 127};
+        auto run = [&](unsigned n, bool pump) {
+            std::vector<float> l(n), r(n), ml(n), mr(n);
+            a.render(l.data(), r.data(), n); b.render(ml.data(), mr.data(), n);
+            if (pump) while (pager.pump()) {}
+            return std::make_pair(l, ml);
+        };
+        bool same = true;
+        float most = 0;
+        for (unsigned k = 0; k < 900 && b.sounding(); ++k) {
+            const auto [got, want] = run(runs[k % 5], true);
+            // From inside, the first windows have nothing before the chunk to line up with: not compared, only bounded.
+            if (!inside) same = same && got == want;
+            for (float v : got) most = std::max(most, std::fabs(v));
+        }
+        CHECK(same && most > 0.3f && most < 1.5f);
+        CHECK(a.underruns == 0 && a.waits == 0);
+        if (tempo != 960) continue;
+        // The pager stops: silence, counted, nothing read that is not there; then back where the one in memory is.
+        bool quiet = false;
+        unsigned blocks = 0;
+        for (; blocks < 900 && a.underruns < 40; ++blocks) {
+            const auto got = run(128, false).first;
+            for (float v : got) CHECK(std::fabs(v) < 1.5f);
+            quiet = peak_of(got, 0, 128) == 0;
+        }
+        CHECK(quiet && a.underruns == 40 && a.sounding());
+        while (pager.pump()) {}
+        float back = 0;
+        for (unsigned k = 0; k < 40; ++k) for (float v : run(128, true).first) { CHECK(std::fabs(v) < 1.5f); back = std::max(back, std::fabs(v)); }
+        CHECK(back > 0.2f && a.underruns == 40);
+        a.cut_all();
+        while (pager.pump()) {}
+    }
+    pinned_card = nullptr;
+    std::puts("audio warp ok");
+}
+
 void audio_track_playback() {
     auto project = std::make_unique<Project>();
     auto bank = std::make_unique<PatternBank>();
@@ -13543,6 +13742,7 @@ static void* run_tests(void*) {
     audio_track_playback();
     audio_track_free_take();
     audio_warp();
+    audio_warp_clean();
     exports_p4();
     modulators_p4();
     delay_pool_clears();

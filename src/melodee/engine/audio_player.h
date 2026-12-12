@@ -4,6 +4,7 @@
 #include "melodee/engine/engine.h"
 #include "melodee/engine/multisample.h"
 #include "melodee/engine/stream_pager.h"
+#include "melodee/engine/tones.h"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -25,9 +26,11 @@
 // Warp fits a take to the tempo playing, as the MPC's Warp does: it plays
 // faster or slower by the tempo against the one it was recorded at, and keeps
 // its place in the pattern. Repitch plays it faster or slower, its pitch with
-// it; Stretch keeps its pitch (or moves it by its semitones and cents) by
-// reading it in overlapping 60 ms windows, each starting where it best lines
-// up with the one before (WSOLA).
+// it; Stretch keeps its pitch (or moves it by its semitones and cents) as a
+// kit pad's Tones does (engine/tones.h): overlapping 60 ms windows, each
+// starting where it best lines up with the one before, and each hit found
+// ahead and played whole, on its time. A take whose speed and pitch are both
+// its own is read straight, as with Warp off.
 namespace melodee {
 
 // A pattern's take as played: frames [offset, offset + frames) of `take`, from the pattern's top.
@@ -69,8 +72,11 @@ public:
     static constexpr float fade_seconds = 0.005f;
     static constexpr double slack = 256; // device frames a voice may be off the song after a jump before it moves
     static constexpr float window_seconds = 0.06f; // Stretch's windows, half of each overlapping the next
-    static constexpr float search_seconds = 0.008f, match_seconds = 0.008f; // where a window may start, what it matches
+    RegionPlayer() { for (unsigned n = 0; n < voice_count; ++n) voices[n].rows = uint8_t(n); }
     void set_pager(StreamPager* p) { pager = p; }
+    // Its place among the host's players (its track): each looks for its next windows at its own point between them, so
+    // takes that start together do not all search in one block.
+    void set_turn(unsigned turn) { search_turn = turn % search_turns; }
     void set_tempo(unsigned tenths) { tempo_now = std::max(tenths, 1u); } // the tempo playing, for Warp
     // On a tick of the track's pattern: `clip` its take (nullptr: none), `into` the device frames from the pattern's top
     // to this tick (unrounded), `top` when the pattern starts (again) here, `jumped` when it did not come here from the
@@ -87,18 +93,18 @@ public:
     bool quiet = false; // its regions not heard (Monitor In; Auto while it records): the voices go on where they are
 
 private:
-    struct Voice {
+    struct Voice : TonesTaps { // Stretch's taps, their places in the region
         const RegionClip* clip = nullptr;
         double pos = 0, step = 1; // frames into the region, and a device frame's worth of them (Warp: at the tempo playing)
         double read = 1;          // Stretch: a window's own step through the take (its pitch)
         bool stretch = false;
+        bool opened = false, gap = false; // Stretch: its taps begun; silent since for frames not pinned yet
+        uint32_t low = 0;         // Stretch: the region's first frame it may read (those before may not be pinned)
         int stream = -1;
         bool seeking = false, leaving = false;
         float gain = 1, fade = 0; // a fade: `fade` a frame
-        std::array<double, 2> tap {};      // Stretch: each window's place in the region
-        std::array<uint32_t, 2> age {};    // and how far through it is
-        std::array<bool, 2> on {};
-        uint32_t since = 0, window = 1, hop = 1;
+        float ramp = 0;           // a fade in's (fade_seconds)
+        uint8_t rows = 0;         // its table in band_rows
     };
     std::array<Voice, voice_count> voices {}; // [0] the main voice
     StreamPager* pager = nullptr;
@@ -107,10 +113,16 @@ private:
     static constexpr unsigned max_window = 5760;
     std::array<float, max_window> weights {};
     uint32_t weights_for = 0;
+    static constexpr unsigned search_turns = 8;
+    unsigned search_turn = 0;
+    // On the heap: Stretch's search, and a table a voice for its reads faster than a frame a frame.
+    std::unique_ptr<TonesTaps::AlignScratch> aligning = std::make_unique<TonesTaps::AlignScratch>();
+    std::unique_ptr<std::array<BandRows, voice_count>> band_rows = std::make_unique<std::array<BandRows, voice_count>>();
     // A device frame's worth of the take's frames: its rate against the device's, and with Warp the tempo against its.
     double step_of(const RegionClip& c, float rate) const;
     void steer(Voice& v, float rate); // the voice's steps for the tempo playing
-    double align(const Voice& v, const float* l, const float* r, uint32_t limit, double from, double near) const;
+    void render_stretch(Voice& v, float* left, float* right, unsigned frames);
+    bool advance(Voice& v); // a frame on: its fade; false when it ended
     void begin(const RegionClip* clip, double pos, bool fade_in, float rate);
     void retire_main(float rate);
     void close(Voice& v);
