@@ -7766,7 +7766,7 @@ void samples_unlimited() {
         CHECK(copy.blocks_held() == 0 && !copy[3].used());
         // In a project a table is its blocks' pointers: what a copy of the project carries is the slots in use.
         CHECK(sizeof(SlotTable<SampleRef>) == sizeof(void*) * (sample_slots / SlotTable<SampleRef>::block_slots));
-        CHECK(sample_slots >= track_count * sampler_pads * pad_layers && preview_slot == sample_slots && no_sample > preview_slot);
+        CHECK(sample_slots >= track_count * sampler_pads * 4 && pad_layers == 8 && preview_slot == sample_slots && no_sample > preview_slot);
     }
     // 401 samples across four kits: saved, loaded.
     auto project = std::make_unique<Project>();

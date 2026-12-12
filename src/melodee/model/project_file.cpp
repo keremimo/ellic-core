@@ -182,7 +182,8 @@ void read_pad4(Reader& r, PadSound* pads, unsigned count) {
     pad.gain = int16_t(std::clamp(r.i16(), -2000, 6000));
 }
 // A kit pad's layers (roadmap P3), in LAYR: how a hit picks, layer 1's
-// velocities, then layers 2-4 as they are set. Older builds skip the section
+// velocities, then layers 2-4, or up to the last one set past them (2-8), as
+// they are set. Builds of four layers read the first four; older ones skip the section
 // and play layer 1 alone; older files have no layers.
 // A pad's cloud (PCLD, BCLD): pad, on or off, position, size, density, scan, spread.
 void write_cloud(Writer& w, unsigned n, const PadSound& pad) {
@@ -202,8 +203,11 @@ void read_cloud(Reader& r, PadSound* pads, unsigned count) {
 
 void write_layers(Writer& w, unsigned n, const PadSound& pad) {
     w.u8(n); w.u8(unsigned(pad.layer_play)); w.u8(pad.low_velocity); w.u8(pad.high_velocity);
-    w.u8(pad_layers - 1);
-    for (const auto& l : pad.layers) {
+    unsigned count = 3; // a pad of four layers or fewer is written as builds of four wrote it
+    for (unsigned k = count; k < pad.layers.size(); ++k) if (pad.layers[k].used()) count = k + 1;
+    w.u8(count);
+    for (unsigned k = 0; k < count; ++k) {
+        const auto& l = pad.layers[k];
         w.u16(l.sample); w.u32(l.start); w.u32(l.end); w.i16(l.pitch); w.i16(l.fine); w.i16(l.gain); w.i16(l.pan);
         w.u8(l.low); w.u8(l.high);
     }

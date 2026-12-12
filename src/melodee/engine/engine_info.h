@@ -71,7 +71,7 @@ enum class StageKind : uint8_t {
     Fx,         // a slot of the track's chain: its first row (Shift: the second); Push the next slot
     Trim, PadMix, AmpEnv, Tune, Play, Filter, FiltEnv, // a kit: the last pad's Sample Mode values
     Follow, Cloud, KitFilter,                          // a kit: Melodee's own kit-wide pages
-    Layers,                                            // a kit: the last pad's four layers (roadmap P3)
+    Layers,                                            // a kit: the last pad's layers (roadmap P3)
     Colour,                                            // a kit: the last pad's colour (shell/pad_colour.h)
     PluginSound,       // a PLUGIN track's presets (K1-K3 its performance knobs, engine/macros.h), or its face when it has none; first unless PANEL shows
     PluginEdit,        // a PLUGIN track's own parameters, three a row; the wheel moves the rows

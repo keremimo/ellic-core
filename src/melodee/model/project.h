@@ -451,7 +451,9 @@ struct PluginRef {
     bool used() const { return path[0] != 0; }
 };
 
-static_assert(sample_slots >= track_count * sampler_pads * pad_layers, "a sample slot for every layer of every pad");
+// Not one for every layer of every pad (16384): a load with no slot free is refused ("Samples full"), and an MPC pad's
+// layers stay a streamed instrument (shell/mpc_program.h layers_from_programs()).
+static_assert(sample_slots >= track_count * sampler_pads * 4, "a sample slot for four layers of every pad");
 
 struct Project {
     // Made in project.cpp alone: inline, GCC 11 spent minutes at -O2 on a Project's construction in each file that

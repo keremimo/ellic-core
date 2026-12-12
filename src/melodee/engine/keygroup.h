@@ -47,10 +47,10 @@ std::string keygroup_sample(const KeygroupTags& layer);
 // direction too, the pad then playing its file alone.
 void keygroup_pad(const KeygroupInstrument& instrument, double to_model, PadSound& pad);
 
-// Roadmap P3: a drum pad of two to four layers as the kit pad's own layers,
+// Roadmap P3: a drum pad of two to eight layers as the kit pad's own layers,
 // over what keygroup_pad() (or an .xpj's pad) set: layer 1 is the pad's
 // sample, region, loop and direction, its tune, volume and pan folded into the
-// pad's; layers 2-4 play `slots[n]` with their tune, volume and pan as
+// pad's; layers 2-8 play `slots[n]` with their tune, volume and pan as
 // offsets from layer 1's and their velocities; ZonePlay picks Velocity, Cycle
 // or Random. `to_model[n]` scales a layer's frames to 44.1 kHz. False (the pad
 // untouched) when the pad does not fit: another layer count, or a note-off pad.
