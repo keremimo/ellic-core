@@ -126,7 +126,7 @@ void EngineHost::reload(ProjectPack& pack, bool keep_loops) {
     pending.waiting = false; punch.clear(); punch_target = 255;
     for (auto& l : live) { l.pending.waiting = false; l.punch.stop(); l.punch.clear(); }
     for (auto& k : kept) { k.punch.clear(); k.target = 255; } // pad-fx C
-    flex.clear(); flex_pad = 0; flex_waiting = false; flex_now.store(0, std::memory_order_relaxed);
+    flex.clear(); flex_pad = 0; flex_waiting = false; flex_by = flex_mix_by = -1; flex_now.store(0, std::memory_order_relaxed);
     if (stock_flex) { stock_flex->clear(); stock_flex->pick(0); }
     if (!keep_loops) for (auto& s : slots) s.loop_from = s.loop_ticks = 0; // another project: the last one's editor's loop is not its own
     load_state(pack.project, keep_loops);
@@ -332,7 +332,7 @@ void EngineHost::load_state(const Project& project, bool keep_loops) {
     comp.set(comp_settings);
     // Pad FX's K1-K3 and Flex Beat's settings.
     mpc_params = project.pad_fx_params;
-    flex_mode = project.flex.mode; flex_mix = project.flex.mix; flex_quantize = project.flex.quantize;
+    flex_mode = project.flex.mode; flex_mix = flex_mix_own = project.flex.mix; flex_mix_by = -1; flex_quantize = project.flex.quantize;
     if (stock_flex) { stock_flex->set_loop(flex_mode); stock_flex->set_mix(flex_mix); stock_flex->set_quantize(flex_quantize); }
     stock_knob = project.stock_knob;
     if (stock_pads) stock_knob_setup();
@@ -922,6 +922,8 @@ void EngineHost::apply(const Command& c) {
         break;
     }
     case Type::FlexBeat:
+        if (c.index == 0) flex_by = -1; // the hand's now, not a lane's
+        if (c.index == 2) { flex_mix_by = -1; flex_mix_own = uint8_t(std::clamp<int>(c.value, 0, 100)); }
         if (stock_flex) { // the stock app's: its own rules for when a pad takes over
             switch (c.index) {
             case 0: stock_flex->pick(unsigned(c.value) % flex_shape_pads); break;
@@ -1941,6 +1943,7 @@ void EngineHost::mod_back(unsigned t, int param, unsigned pad) {
 // A modulated value to its lane, as Motion would write it, telling no modulator (at a block's start: straight in).
 void EngineHost::mod_write(unsigned t, unsigned param, unsigned pad, int value) {
     auto& slot = slots[t % track_count];
+    if (is_flex_lane(param)) return; // Flex Beat's: Motion's only
     if (is_strip_lane(param)) { move_strip(t % track_count, param, value); return; } // a modulator's swing: Stop leaves it
     if (is_mix_lane(param)) {
         bool mix = slot.mix_moved, master = slot.master_moved; // a modulator's swing is not Motion's: Stop leaves it be
@@ -2194,6 +2197,7 @@ void EngineHost::restore(Slot& slot) {
         for (unsigned b = 0; b < bus_count; ++b) returns[b] = returns_base[b] / 100.0f;
         slot.master_moved = false;
     }
+    restore_flex(unsigned(&slot - slots.data())); // and Flex Beat
     if (slot.wheel_moved) engine_wheel(slot, slot.wheel); // the mod wheel, back where the fader left it
     slot.wheel_moved = false;
     if (slot.bend_moved) engine_bend(slot, slot.bend); // and the pitch bend
@@ -2214,7 +2218,15 @@ void EngineHost::restore(Slot& slot) {
 void EngineHost::play_motion(unsigned t, Slot& slot, const Pattern& pattern, uint32_t from, uint32_t to, bool top) {
     const uint32_t at = from; // a tick of a directed track plays [from, to) of its pattern (directed())
     if (top) {
+        // Flex Beat across the loop point: a One Shot this lane began plays its bar out, a Loop only when the lane picks
+        // the same pad on the start (then it plays on, not begun again).
+        const bool flexing = flex_by == int(t) && !stock_flex && flex_pad && flex.on();
+        const MotionPoint* first = from == 0 ? pattern.point_at(0, motion_flex, 0) : nullptr;
+        flex_keep = flex_pad && flex.on() && flex_mode && !stock_flex && first && first->value == int(flex_pad);
+        const bool held = flexing && (!flex_mode || flex_keep);
+        if (held) flex_by = -1;
         restore(slot);
+        if (held) flex_by = int(t);
         // A lane whose first point was set by hand holds its value from the start, as planned beforehand (played_pattern()).
         // A pattern not planned (or edited since) plays no ramps: its points hold, as in builds before ramps.
         if (pattern.ramps_planned())
@@ -2374,6 +2386,7 @@ void EngineHost::restore_mix(Slot& slot, unsigned param) {
 }
 
 void EngineHost::move_lane(unsigned t, Slot& slot, unsigned param, unsigned pad, int value) {
+    if (is_flex_lane(param)) { move_flex(t, param, value); return; }
     if (mods_on) { if (is_master_lane(param)) mod_note_any(param, value, false); else mod_note(t, param, pad, value, false); } // roadmap P4: modulated around it
     if (is_strip_lane(param)) { move_strip(t, param, value); slot.strip_moved = true; return; } // the mixer
     if (is_mix_lane(param)) { move_mix(t, slot, param, value); return; } // roadmap P4
@@ -2418,6 +2431,8 @@ void EngineHost::move_lane(unsigned t, Slot& slot, unsigned param, unsigned pad,
 }
 
 void EngineHost::restore_lane(unsigned t, Slot& slot, unsigned param, unsigned pad) {
+    if (param == motion_flex) { if (flex_by == int(t)) { pick_flex(0); flex_by = -1; } return; }
+    if (param == motion_flex_mix) { if (flex_mix_by == int(t)) { set_flex_mix(flex_mix_own); flex_mix_by = -1; } return; }
     if (mods_on) mod_back(t, int(param), pad); // roadmap P4: modulated around its own again
     if (is_strip_lane(param)) { restore_strip(t, param); return; } // the mixer
     if (is_mix_lane(param)) { restore_mix(slot, param); return; } // roadmap P4
@@ -3289,6 +3304,35 @@ void EngineHost::start_flex() {
     flex_left = bar_length();
     flex_waiting = false;
     flex_now.store(flex_pad, std::memory_order_relaxed);
+}
+
+// A lane's pick, on its tick (Quantize is the recording's: the point is where it was heard).
+void EngineHost::pick_flex(unsigned pad) {
+    if (stock_flex) { stock_flex->pick(pad % flex_shape_pads); return; }
+    flex_pad = uint8_t(pad % flex_pads);
+    flex_waiting = false;
+    if (flex_pad) start_flex();
+    else { flex.stop(); flex_now.store(0, std::memory_order_relaxed); }
+}
+
+void EngineHost::set_flex_mix(int value) {
+    flex_mix = uint8_t(std::clamp(value, 0, 100));
+    if (stock_flex) stock_flex->set_mix(flex_mix);
+    else flex.set_depth(flex_mix / 100.0f);
+}
+
+void EngineHost::move_flex(unsigned t, unsigned param, int value) {
+    if (param == motion_flex_mix) { set_flex_mix(value); flex_mix_by = int(t); return; }
+    const unsigned pad = unsigned(std::clamp(value, 0, int(flex_pads) - 1));
+    const bool on = flex_keep && pad == flex_pad;
+    flex_keep = false;
+    if (!on) pick_flex(pad);
+    flex_by = int(t);
+}
+
+void EngineHost::restore_flex(unsigned t) {
+    if (flex_by == int(t)) { pick_flex(0); flex_by = -1; }
+    if (flex_mix_by == int(t)) { set_flex_mix(flex_mix_own); flex_mix_by = -1; }
 }
 
 void EngineHost::start_punch(const PendingPunch& p) {

@@ -1053,6 +1053,67 @@ void pressure_lane() {
     run(690);
     CHECK(all(K::PolyPressure).empty() && all(K::ChannelPressure).empty() && all(K::NoteOn).size() == 1);
 }
+// Flex Beat's Motion lanes (model/strip.h motion_flex, motion_flex_mix): a point picks a pad on its tick; the next
+// pass starts Empty unless the lane says otherwise, a One Shot plays its bar out, Stop and the hand take it back; both
+// are kept in the file, where a build without them drops them, and neither is printed.
+void flex_lanes() {
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    load_sound(project->tracks[0], EngineKind::Sampler, 0);
+    auto& p = bank->at[0][0];
+    p.length = 2 * project->bar_ticks();
+    auto point = [](uint32_t tick, unsigned param, int value) {
+        MotionPoint m; m.tick = tick; m.param = uint8_t(param); m.value = int16_t(value); return m;
+    };
+    const uint32_t q = ticks_per_quarter;
+    CHECK(is_flex_lane(motion_flex) && is_flex_lane(motion_flex_mix) && !is_strip_lane(motion_flex) && !is_mix_lane(motion_flex) && pad_param_of(motion_flex) < 0);
+    CHECK(lane_own(*project, 0, motion_flex, 0) == 0 && lane_own(*project, 0, motion_flex_mix, 0) == 100);
+    std::vector<int32_t> out(256);
+    std::unique_ptr<EngineHost> host;
+    unsigned block = 0;
+    auto play = [&] {
+        host = std::make_unique<EngineHost>();
+        host->load(*project, *bank);
+        host->set_audio_format(44100, 384);
+        host->send({Command::Type::Play, 0, 0, 0, 0});
+        block = 0;
+    };
+    auto to = [&](double beat) { // at 120 BPM a beat is 22050 frames
+        for (; block * 128.0 < beat * 22050; ++block) host->render(out.data(), 128, 1);
+        return host->flex_playing();
+    };
+    // Loop: on from its point to the next, Empty from the pattern's start.
+    project->flex.mode = 1;
+    CHECK(p.write_motion(point(q, motion_flex, 3)) && p.write_motion(point(6 * q, motion_flex, 7)));
+    play();
+    CHECK(to(0.9) == 0 && to(1.1) == 3 && to(5.9) == 3 && to(6.1) == 7 && to(7.9) == 7 && to(8.1) == 0 && to(9.1) == 3);
+    host->send({Command::Type::FlexBeat, 0, 0, 3, 0});
+    host->send({Command::Type::FlexBeat, 0, 0, 0, 5}); // the hand takes over until the next point
+    CHECK(to(9.3) == 5 && to(14.1) == 7);
+    host->send({Command::Type::Stop, 0, 0, 0, 0});
+    CHECK(to(14.3) == 0);
+    // A point on the start: across the loop point without a gap.
+    CHECK(p.write_motion(point(0, motion_flex, 7)));
+    play();
+    CHECK(to(0.1) == 7 && to(1.1) == 3 && to(7.9) == 7 && to(8.1) == 7);
+    // One Shot: a bar, then Empty; one over the loop point plays its bar out.
+    project->flex.mode = 0;
+    p.motion.clear();
+    CHECK(p.write_motion(point(q, motion_flex, 3)) && p.write_motion(point(7 * q, motion_flex, 4)));
+    play();
+    CHECK(to(1.1) == 3 && to(4.9) == 3 && to(5.1) == 0 && to(7.1) == 4 && to(8.5) == 4 && to(9.1) == 3);
+    // The file: both lanes back, the line of the mix with them.
+    auto line = point(0, motion_flex_mix, 20); line.ramp = true;
+    CHECK(p.write_motion(line) && p.write_motion(point(4 * q, motion_flex_mix, 90)));
+    auto bytes = save_project(*project, *bank);
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(bytes, *back, *back_bank).empty() && back_bank->at[0][0].motion == p.motion);
+    for (size_t n = 0; n + 4 <= bytes.size(); ++n) CHECK(std::memcmp(&bytes[n], "MOTK", 4) != 0); // where an older build would take them for a pad's values
+    print_project(*back, *back_bank, 0, 0);
+    CHECK(back_bank->at[0][0].motion.empty());
+}
+
 // Freeze plan F3: an audio track's take lives in its pattern (a pattern with one is not empty) and goes through a
 // file with the track's settings; a take on a track that is not an audio track is dropped.
 void audio_takes() {
@@ -13890,6 +13951,7 @@ static void* run_tests(void*) {
     audio_takes();
     motion();
     pressure_lane();
+    flex_lanes();
     note_mutes();
     pad_mute_lane();
     layouts();

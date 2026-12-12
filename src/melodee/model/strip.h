@@ -112,6 +112,11 @@ static_assert(motion_strip_base + motion_strip_count <= motion_cc && motion_cc <
 // played back to the track's sound as the hand played it: a PLUGIN track's plug-in, a MIDI track's PRESSURE.
 constexpr unsigned motion_pressure = 252;
 static_assert(motion_strip_base + motion_strip_count <= motion_pressure && motion_pressure < motion_cc, "the pressure lane fits below the CC lane");
+// Flex Beat's two lanes, over the master as its page is: the pad playing (0 Empty, 1..15; each point a pick, nothing
+// between) and its mix.
+constexpr unsigned motion_flex = motion_strip_base + motion_strip_count, motion_flex_mix = motion_flex + 1;
+static_assert(motion_flex_mix < motion_pressure, "Flex Beat's lanes fit below the pressure lane");
+constexpr bool is_flex_lane(unsigned param) { return param == motion_flex || param == motion_flex_mix; }
 constexpr bool is_strip_lane(unsigned param) { return param >= motion_strip_base && param < motion_strip_base + motion_strip_count; }
 constexpr StripPart strip_lane_part(unsigned param) { return strip_lane_parts[(param - motion_strip_base) % motion_strip_count]; }
 // The lane of `part`, or -1 (a switch, the key).

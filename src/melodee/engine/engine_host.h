@@ -1043,6 +1043,15 @@ private:
     bool flex_quantize = true, flex_waiting = false;
     double flex_left = 0; // samples of its bar left
     void start_flex();
+    // Flex Beat's lanes (model/strip.h motion_flex): the track whose Motion moved each last, -1 the hand. Its pattern's
+    // start and Stop put them back (Empty, the mix as set); a pad or K3 takes over until the lane's next point.
+    int flex_by = -1, flex_mix_by = -1;
+    uint8_t flex_mix_own = 100; // the mix as set
+    bool flex_keep = false;     // the lane's point on the pattern's start picks the pad already looping: it plays on
+    void pick_flex(unsigned pad);
+    void set_flex_mix(int value);
+    void move_flex(unsigned t, unsigned param, int value);
+    void restore_flex(unsigned t);
     std::atomic<unsigned> flex_now {0};
     std::unique_ptr<FlexShapes> stock_flex; // use_stock_flex(): the stock app's shapes in place of `flex`
     bool stock_repeat = false;               // use_stock_repeat()

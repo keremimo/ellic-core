@@ -440,15 +440,16 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
                 w.end(at);
             }
             // Motion (roadmap P1): the pattern's own points at their ticks, locks with their hold. The mixer strip's lanes
-            // (model/strip.h) in MOTS, the same records, which older builds skip (they took 206.. for a pad's values).
+            // (model/strip.h) and Flex Beat's in MOTS, the same records, which older builds skip (they took 206.. for a pad's
+            // values; those with the strip's lanes leave Flex Beat's points out).
             for (bool strip_lanes : {false, true}) {
                 uint32_t count = 0;
-                for (const auto& m : pattern.motion) count += is_strip_lane(m.param) == strip_lanes;
+                for (const auto& m : pattern.motion) count += (is_strip_lane(m.param) || is_flex_lane(m.param)) == strip_lanes;
                 if (!count) continue;
                 at = w.begin(strip_lanes ? "MOTS" : "MOTK");
                 w.u8(t); w.u8(p); w.u32(count);
                 for (const auto& m : pattern.motion)
-                    if (is_strip_lane(m.param) == strip_lanes) { w.u32(m.tick); w.u8(m.param); w.u8(m.pad); w.i16(m.value); w.u16(std::min<uint32_t>(m.hold, 0xffff)); }
+                    if ((is_strip_lane(m.param) || is_flex_lane(m.param)) == strip_lanes) { w.u32(m.tick); w.u8(m.param); w.u8(m.pad); w.i16(m.value); w.u16(std::min<uint32_t>(m.hold, 0xffff)); }
                 w.end(at);
             }
             uint32_t long_holds = 0;
@@ -1750,7 +1751,7 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                 if (r.ok) pattern.set_lane_length(key, uint32_t(std::min<uint64_t>(ticks(lane), max_pattern_ticks))); // EVNT came first: the pattern's length is known
             }
         } else if (name == "MOTK" || name == "MOTS") { // Motion (roadmap P1): a pattern's points at their ticks
-            // (MOTS: the mixer strip's lanes, after MOTK, joining its points)
+            // (MOTS: the mixer strip's lanes and Flex Beat's, after MOTK, joining its points)
             unsigned t = r.u8(), p = r.u8();
             if (t >= track_count || p >= pattern_count) continue;
             auto& pattern = patterns->at[t][p];
@@ -1765,7 +1766,7 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
                 m.param = uint8_t(r.u8()); m.pad = uint8_t(r.u8() % sampler_pads); m.value = int16_t(r.i16());
                 unsigned hold = r.u16();
                 m.hold = hold ? note_ticks(ticks(hold)) : 0;
-                if (r.ok && is_strip_lane(m.param) == strip_lanes) pattern.motion.push_back(m);
+                if (r.ok && (is_strip_lane(m.param) || is_flex_lane(m.param)) == strip_lanes) pattern.motion.push_back(m);
             }
             pattern.sort_motion();
         } else if (name == "MHLD") { // locks held longer than MOTK holds (after MOTK and MOTS): by tick and lane

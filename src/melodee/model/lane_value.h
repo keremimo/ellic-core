@@ -15,6 +15,8 @@ inline int lane_own(const Project& project, unsigned t, unsigned param, unsigned
     if (param == motion_bend) return track.bend;
     if (param == motion_cc) return 0; // issue 66: a controller has no value of its own in the project
     if (param == motion_pressure) return 0; // a key not pressed
+    if (param == motion_flex) return 0; // Empty until a point picks a pad
+    if (param == motion_flex_mix) return project.flex.mix;
     if (is_strip_lane(param)) return strip_get(track.strip, strip_lane_part(param)); // the mixer
     if (is_mix_lane(param)) {
         if (param == motion_level) return track.mix.level;
