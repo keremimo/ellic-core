@@ -284,7 +284,7 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
             const auto& pattern = patterns.at[t][p];
             bool plain = pattern.length == 16 * sixteenth_ticks && pattern.division == Division::Sixteenth && pattern.events.empty() &&
                          pattern.motion.empty() && pattern.lanes.empty() && pattern.feel == Feel {} && pattern.euclids.empty() &&
-                         pattern.punches.empty() && !pattern.program && pattern.free && pattern.tempos.empty(); // not written: an empty Free pattern of a bar
+                         pattern.punches.empty() && !pattern.program && !pattern.follow.on() && pattern.free && pattern.tempos.empty(); // not written: an empty Free pattern of a bar
             if (plain) continue;
             at = w.begin("EVNT");
             w.u8(t); w.u8(p); w.u32(pattern.length); w.u8(unsigned(pattern.division));
