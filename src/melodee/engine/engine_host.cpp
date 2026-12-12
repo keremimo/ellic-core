@@ -66,6 +66,7 @@ EngineHost::EngineHost(bool lean, unsigned delay_blocks)
     }
     // Build every engine's static tables now, not on the audio thread.
     for (unsigned k = 0; k < unsigned(EngineKind::Count); ++k) (void)engine_info(EngineKind(k));
+    (void)click_hits();
     knob_in.set_bypass(true); // Rec Input FX rests until a take waits or runs (render())
     { // freeze plan F2b: the centre's pan law worked out as set_pan() works it out at run time
         volatile int held = 0;
@@ -951,6 +952,8 @@ void EngineHost::apply(const Command& c) {
     case Type::Click:
         click = c.value != 0;
         click_level = std::clamp<int>(c.index, 0, 100) / 100.0f;
+        click_sound = c.track < click_sound_count ? c.track : 0;
+        if (c.pattern && !stock_click && !count_left && !(click && running)) strike_click(true, 0); // Settings' row, unless it is heard already
         break;
     case Type::Arp: {
         auto& a = slot.arp;
@@ -3532,16 +3535,25 @@ void EngineHost::play_event(unsigned t, Slot& slot, const Pattern& pattern, size
     }
 }
 
+void EngineHost::strike_click(bool first, unsigned wait) {
+    if (click_sound && !stock_click) {
+        click_ring ^= 1;
+        click_rings[click_ring] = {&click_hits()[click_sound][first ? 0 : 1], 0, wait};
+        return;
+    }
+    click_env = 1; click_phase = 0; click_wait = wait;
+    click_step = (first ? 1568.0f : 1046.0f) / dsp::sample_rate();
+    click_accent = first ? 1.0f : 0.6f; click_pulse = stock_click ? unsigned(std::lround(dsp::sample_rate() / 1000.0)) : 0;
+    if (stock_click) click_wait += block_at; // on its tick's frame, not the block's first
+    click_fall = std::pow(0.9985f, dsp::model_rate / dsp::sample_rate());
+}
+
 void EngineHost::tick() {
     // Count-In: a bar of the metronome before the song starts.
     if (count_left) {
         unsigned done = bar - count_left;
         if (done % beat == 0) {
-            click_env = 1; click_phase = 0; click_wait = pdc.total; // as late as what it counts (roadmap P4)
-            click_step = (done == 0 ? 1568.0f : 1046.0f) / dsp::sample_rate();
-            click_accent = done == 0 ? 1.0f : 0.6f; click_pulse = stock_click ? unsigned(std::lround(dsp::sample_rate() / 1000.0)) : 0;
-            if (stock_click) click_wait += block_at; // on its tick's frame, not the block's first
-            click_fall = std::pow(0.9985f, dsp::model_rate / dsp::sample_rate());
+            strike_click(done == 0, pdc.total); // as late as what it counts (roadmap P4)
             count_beat.store(done / beat + 1, std::memory_order_relaxed);
         }
         --count_left;
@@ -3567,13 +3579,7 @@ void EngineHost::tick() {
     }
     if (flex_waiting && tick_now % sixteenth_ticks == 0) start_flex();
     // The metronome: every beat while playing, higher on the bar.
-    if (click && tick_now % beat == 0) {
-        click_env = 1; click_phase = 0; click_wait = pdc.total; // as late as what it counts (roadmap P4)
-        click_step = (bar_phase() == 0 ? 1568.0f : 1046.0f) / dsp::sample_rate();
-        click_accent = bar_phase() == 0 ? 1.0f : 0.6f; click_pulse = stock_click ? unsigned(std::lround(dsp::sample_rate() / 1000.0)) : 0;
-        if (stock_click) click_wait += block_at; // on its tick's frame, not the block's first
-        click_fall = std::pow(0.9985f, dsp::model_rate / dsp::sample_rate());
-    }
+    if (click && tick_now % beat == 0) strike_click(bar_phase() == 0, pdc.total); // as late as what it counts (roadmap P4)
     // A pattern render ends after its ticks, on the frame.
     if (!bounce_song && render_out.running() && tick_now >= bounce_ticks) render_out.finish(block_at);
     if (bar_phase() == 0) { freeze_at_bar(); bar_start(); } // freeze plan F2b: a frozen track switches on a bar line
@@ -4646,6 +4652,14 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
             click_phase += click_step; click_phase -= std::floor(click_phase);
             click_env *= click_fall;
             master_l[f] += blip; master_r[f] += blip;
+        }
+        for (auto& ring : click_rings) {
+            if (!ring.hit) continue;
+            if (ring.wait) { --ring.wait; continue; }
+            const float struck = ring.hit->read(ring.at) * click_level;
+            master_l[f] += struck; master_r[f] += struck;
+            ring.at += ClickHit::rate / dsp::sample_rate();
+            if (ring.at >= double(ring.hit->frames.size())) ring.hit = nullptr;
         }
         out_l = std::max(std::fabs(master_l[f]), out_l * meter_fall); // the mix, for the meters
         out_r = std::max(std::fabs(master_r[f]), out_r * meter_fall);

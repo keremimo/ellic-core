@@ -78,7 +78,7 @@ struct Command {
         RecordNow, RecordStop,
         RecordAutoEnd, // value = silence dB, position = frames of it (at the model rate) that end the next Free take; 0 never
         Reload,      // pack: a whole project to switch to; handed back through the host's done queue
-        Click,       // value: on; index: level 0..100
+        Click,       // value: on; index: level 0..100; track: ClickSound (engine/click_sounds.h); pattern 1: heard once now
         Arp,         // track; index = 0 on, 1 mode, 2 rate, 3 octaves, 4 gate; value
         ArpKey,      // track, index = key, value = velocity (0: let go)
         Repeat,      // Note Repeat: track; index = 0 on, 2 rate, 5 pressure as velocity; value

@@ -3,6 +3,7 @@
 #pragma once
 #include "melodee/engine/spsc_queue.h"
 #include "melodee/engine/arp.h"
+#include "melodee/engine/click_sounds.h"
 #include "melodee/engine/channel_strip.h"
 #include "melodee/engine/note_repeat.h"
 #include "melodee/engine/command.h"
@@ -1016,6 +1017,11 @@ private:
     SpscQueue<512, ArpWritten> arp_written;     // its notes for Seq Record
     bool click = false;
     float click_level = 0.4f, click_env = 0, click_phase = 0, click_step = 0;
+    uint8_t click_sound = 0; // ClickSound
+    struct ClickRing { const ClickHit* hit = nullptr; double at = 0; unsigned wait = 0; };
+    std::array<ClickRing, 2> click_rings {}; // every sound but Beep: the last hit, and the one before ringing out
+    unsigned click_ring = 0;
+    void strike_click(bool first, unsigned wait); // a beat's hit, `first` the bar's, after `wait` frames
     float click_fall = 0.9985f; // the blip's fall a frame: 0.9985 a 44.1 kHz frame, the same time at any rate
     float record_l[block] {}, record_r[block] {};
     float tap_l[block] {}, tap_r[block] {}; // the Track source this block
