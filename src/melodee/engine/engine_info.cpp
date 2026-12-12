@@ -62,7 +62,7 @@ const EngineInfo& engine_info(EngineKind kind) {
         p[AudioMonitor] = {"MONITOR", 0, 1, 1, Format::Switch, nullptr};
         p[AudioLevel] = {"LEVEL", 0, 127, 100, Format::Level, nullptr};
         p[SysexOnLoad] = {"ON LOAD", 0, 1, 0, Format::Switch, nullptr};
-        for (int n = 0; n < 16; ++n) p[size_t(PatternProgram0 + n)] = {"PATTERN PROG", 0, 128, 0, Format::Program, nullptr};
+        for (int n = 0; n < 16; ++n) p[size_t(PatternProgram0 + n)] = {"CLIP PROG", 0, 128, 0, Format::Program, nullptr};
         return p;
     }();
     static const auto midi_pages = [] {

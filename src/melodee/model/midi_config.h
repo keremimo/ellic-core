@@ -31,12 +31,12 @@ inline const char* track_midi_in_name(TrackMidiIn in) {
     static const char* const names[] {"Any", "External", "USB"};
     return names[unsigned(in) % unsigned(TrackMidiIn::Count)];
 }
-// What a Program Change in does (MidiConfig::program_change): nothing; Sequence: 1..16 launches that sequence;
+// What a Program Change in does (MidiConfig::program_change): nothing; Scene: 1..16 launches that sequence;
 // Plug-in: the plug-in of each track the message reaches loads that preset (the Bank Select CCs before it pick the
 // bank of 128). Plain numbers, so 0/1 read as the off/on of older settings files.
 constexpr uint8_t program_off = 0, program_sequence = 1, program_plugin = 2, program_choices = 3;
 inline const char* program_change_name(unsigned value) {
-    static const char* const names[] {"Off", "Sequence", "Plug-in"};
+    static const char* const names[] {"Off", "Scene", "Plug-in"};
     return names[value % program_choices];
 }
 // How a knob sends its turns (MidiConfig::preset_knob), by the names DAWs' MIDI mapping uses: Absolute its position;

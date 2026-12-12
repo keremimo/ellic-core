@@ -10,7 +10,7 @@
 // Here the steps lie end to end from bar 1: each step is a clip on every used track whose pattern in that sequence
 // (model/scene_links.h) has notes, as long as the sequence times its repeats (the pattern repeats inside the clip).
 // A track with no notes there gets no clip, so it is silent, as on the MPC. A marker on each step's bar takes the
-// sequence's name, or SEQ n. With `tempos` (the MPC's tempo per sequence, the song's Ignore Tempo off), the tempo
+// sequence's name, or SCENE n. With `tempos` (the MPC's tempo per sequence, the song's Ignore Tempo off), the tempo
 // lane steps to each step's sequence tempo where it changes, since the song plays one tempo unless its lane has
 // points. With none of them different from the project's, the lane stays empty.
 namespace melodee {
@@ -59,7 +59,7 @@ inline unsigned song_from_steps(Project& project, const PatternBank& bank, const
             marker.bar = uint16_t(bar);
             const auto& scene = project.scenes[n];
             if (scene.name[0]) std::copy(std::begin(scene.name), std::end(scene.name), std::begin(marker.name));
-            else std::snprintf(marker.name, sizeof(marker.name), "SEQ %u", n + 1);
+            else std::snprintf(marker.name, sizeof(marker.name), "SCENE %u", n + 1);
             song.markers[song.marker_count++] = marker;
         }
         if (lane && (!placed || tempo_of(n) != last_tempo)) song.tempo.set(bar, tempo_of(n), false);

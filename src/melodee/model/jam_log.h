@@ -111,7 +111,7 @@ inline JamTake jam_to_song(Project& project, const PatternBank& bank, const JamL
         marker.bar = uint16_t(bar);
         const auto& scene = project.scenes[unsigned(n) % pattern_count];
         if (scene.name[0]) std::copy(std::begin(scene.name), std::end(scene.name), std::begin(marker.name));
-        else std::snprintf(marker.name, sizeof(marker.name), "SEQ %u", unsigned(n) % pattern_count + 1);
+        else std::snprintf(marker.name, sizeof(marker.name), "SCENE %u", unsigned(n) % pattern_count + 1);
         song.markers[song.marker_count++] = marker;
     }
     // The tempo lane: a step where the jam's tempo differs from what the song would play there.
