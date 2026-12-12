@@ -12,7 +12,7 @@
 // chain is that track's order, see docs/ROADMAP.md, P5's decisions).
 namespace melodee {
 
-enum class FollowAction : uint8_t { None, Next, Previous, Any, Again, Stop, Count };
+enum class FollowAction : uint8_t { None, Next, Previous, Any, Again, Stop, Return, Count };
 
 struct PatternFollow {
     uint8_t action = 0;  // FollowAction: the first
@@ -21,6 +21,7 @@ struct PatternFollow {
     uint8_t count = 1;   // after so many, 1..64
     bool plays = false;  // of its own plays, else bars
     bool on() const { return action || other; }
+    bool returns() const { return action == uint8_t(FollowAction::Return) || other == uint8_t(FollowAction::Return); } // a fill: not what another returns to
     bool operator==(const PatternFollow& o) const {
         return action == o.action && other == o.other && chance == o.chance && count == o.count && plays == o.plays;
     }
@@ -29,7 +30,7 @@ struct PatternFollow {
 constexpr unsigned follow_most = 64; // count's top
 
 inline const char* follow_name(unsigned action) {
-    static const char* const names[] {"OFF", "NEXT", "PREV", "ANY", "AGAIN", "STOP"};
+    static const char* const names[] {"OFF", "NEXT", "PREV", "ANY", "AGAIN", "STOP", "RETURN"};
     return names[action % unsigned(FollowAction::Count)];
 }
 
@@ -64,10 +65,16 @@ inline bool follow_plan(const PatternFollow& f, FollowDice& dice, unsigned& acti
 // A track's patterns, a bit each (those with notes, for a follow action).
 using PatternSet = std::bitset<pattern_count>;
 
+// What a track did before its pattern, for Return: one of its patterns, or one of these.
+constexpr unsigned follow_nothing = 255; // no pattern before it: it plays on
+constexpr unsigned follow_silence = 254; // the track was off or stopped: silent again
+
 // Where an action goes from pattern `from` among the track's patterns with notes (`filled`, a bit each): another
 // pattern, the same (Again), or -1: the track stops. Next and Previous go round, across the banks; Any is one of the
-// others at random, the same when it is the only one. Nothing filled: it stops.
-inline int follow_target(unsigned action, unsigned from, const PatternSet& filled, FollowDice& dice) {
+// others at random, the same when it is the only one. Nothing filled: it stops. Return goes to
+// what the track did `before`, a pattern without notes too.
+inline int follow_target(unsigned action, unsigned from, const PatternSet& filled, FollowDice& dice, unsigned before = follow_nothing) {
+    if (action == unsigned(FollowAction::Return)) return before == follow_silence ? -1 : int((before < pattern_count ? before : from) % pattern_count);
     if (filled.none() || action == unsigned(FollowAction::Stop)) return -1;
     from %= pattern_count;
     switch (FollowAction(action)) {

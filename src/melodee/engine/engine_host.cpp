@@ -637,6 +637,7 @@ void EngineHost::load_track(unsigned t, const Track& track) {
     for (unsigned b = 0; b < bus_count; ++b) { slot.sends[b] = track.mix.sends[b] / 100.0f; slot.mix_sends[b] = track.mix.sends[b]; }
     slot.mute = track.mix.mute; slot.solo = track.mix.solo;
     slot.set_pattern(track.pattern);
+    slot.before = follow_nothing; slot.heard = false;
     slot.off = track.off; slot.off_queued = false; // sequence links: silent from the next Play
     patterns_now[t].store(slot.pattern, std::memory_order_relaxed);
     for (unsigned k = 0; k < max_slots; ++k) {
@@ -1300,7 +1301,7 @@ void EngineHost::apply(const Command& c) {
             slot.launch_when = c.pattern;
             slot.launch_at = launch_tick(c.track % track_count, c.pattern, tick_now);
         }
-        else if (!song_mode) { slot.set_pattern(uint8_t(c.value % pattern_count)); slot.queued = 255; slot.off = false; lead = slot.pattern; follow_tempo(); }
+        else if (!song_mode) { leave_pattern(c.track % track_count, unsigned(c.value) % pattern_count); slot.set_pattern(uint8_t(c.value % pattern_count)); slot.queued = 255; slot.off = false; lead = slot.pattern; follow_tempo(); }
         patterns_now[c.track % track_count].store(slot.pattern, std::memory_order_relaxed);
         if (!running && slot.kind == EngineKind::Midi) midi_program(c.track % track_count, frame_now, false); // roadmap P4: its own program
         break;
@@ -1368,10 +1369,12 @@ void EngineHost::apply(const Command& c) {
         count_from.store(tick_now, std::memory_order_relaxed);
         tick_count.store(tick_now, std::memory_order_relaxed); // not the last run's count while the count-in plays
         loop_restart = true;
-        for (auto& s : slots) {
+        for (unsigned t = 0; t < track_count; ++t) {
+            auto& s = slots[t];
             if (s.off_queued) { s.off = true; s.off_queued = false; }
-            if (s.queued != 255) { s.set_pattern(s.queued); s.queued = 255; s.off = false; } // a launch ends off
+            if (s.queued != 255) { leave_pattern(t, s.queued); s.set_pattern(s.queued); s.queued = 255; s.off = false; } // a launch ends off
             s.set_start(0); s.clip = -1; s.silent = song_mode || s.off; // off (sequence links): until a launch
+            s.heard = !song_mode;
         }
         in_song.store(song_mode, std::memory_order_relaxed);
         {
@@ -1413,7 +1416,7 @@ void EngineHost::apply(const Command& c) {
         for (unsigned t = 0; t < track_count; ++t) {
             positions_now[t].store(-1, std::memory_order_relaxed);
             for (auto& skip : slots[t].skips) skip.key = -1;
-            if (slots[t].queued != 255) { slots[t].set_pattern(slots[t].queued); slots[t].queued = 255; slots[t].off = false; } // a launch ends off
+            if (slots[t].queued != 255) { leave_pattern(t, slots[t].queued); slots[t].set_pattern(slots[t].queued); slots[t].queued = 255; slots[t].off = false; } // a launch ends off
             if (slots[t].off_queued) { slots[t].off = true; slots[t].off_queued = false; } // off waiting for its bar
             slots[t].silent = false; slots[t].clip = -1;
             slots[t].follow_do = 0; // roadmap P5
@@ -2511,6 +2514,7 @@ void EngineHost::bar_start() {
             // A MIDI track that read this launch ahead (play_ahead()) sent these already, ahead of the notes it sent.
             const bool sent = slot.kind == EngineKind::Midi && slot.ahead_bar == tick_now && slot.ahead_queued == slot.queued;
             if (slot.kind == EngineKind::Midi && slot.queued != slot.pattern && !sent) midi_all_off(t, early_frame(t)); // the old pattern's notes end
+            leave_pattern(t, slot.queued);
             slot.set_pattern(slot.queued, tick_now); slot.queued = 255;
             drop_kept(t); // pad-fx C: the old pattern's punches end here
             if (slot.kind == EngineKind::Midi && !sent) midi_program(t, early_frame(t), false); // roadmap P4: a pattern's own program, ahead of its notes
@@ -2614,6 +2618,20 @@ void EngineHost::plan_follow(unsigned t) {
     slot.follow_do = uint8_t(action);
 }
 
+// What a Return on the next pattern goes back to (issue 156): the pattern left, or silence where the track was off or
+// stopped. A pattern that returns itself (a fill) is passed over, so a fill launched from a fill still goes back to
+// the pattern before both; the same pattern again and one that never played change nothing.
+void EngineHost::leave_pattern(unsigned t, unsigned to) {
+    auto& slot = slots[t % track_count];
+    const bool silent = slot.silent || slot.off;
+    if (to == slot.pattern && !silent) return;
+    const bool heard = slot.heard;
+    slot.heard = running;
+    if (!heard) return;
+    if (silent) slot.before = follow_silence;
+    else if (!patterns[t % track_count][slot.pattern % pattern_count]->follow.returns()) slot.before = slot.pattern;
+}
+
 // Its follow action comes, on this tick: another of the track's patterns with notes from its top, the same again, or
 // the track stops (silent until a launch or Play). The shell follows by follows_of().
 void EngineHost::follow(unsigned t) {
@@ -2622,10 +2640,11 @@ void EngineHost::follow(unsigned t) {
     slot.follow_do = 0;
     PatternSet filled;
     for (unsigned p = 0; p < pattern_count; ++p) if (!patterns[t][p]->empty()) filled.set(p);
-    int to = follow_target(action, slot.pattern, filled, dice);
+    int to = follow_target(action, slot.pattern, filled, dice, slot.before);
     follows_now[t].store(follows_now[t].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     if (to < 0) { stop_track(t); return; } // STOP
     if (slot.kind == EngineKind::Midi && unsigned(to) != slot.pattern) midi_all_off(t, early_frame(t)); // as a launch
+    leave_pattern(t, unsigned(to));
     slot.set_pattern(uint8_t(to), tick_now);
     drop_kept(t); // pad-fx C: the old pattern's punches end here
     if (slot.kind == EngineKind::Midi) midi_program(t, early_frame(t), false);

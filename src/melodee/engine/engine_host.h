@@ -619,6 +619,10 @@ private:
         uint8_t ahead_pattern = 255, ahead_queued = 255;
         uint32_t loop_from = 0, loop_ticks = 0; // an editor's loop (Command::EditLoop): only these ticks play; as written (edit_loop())
         uint8_t follow_do = 0;
+        // Return (issue 156): what the track did before its pattern (a pattern, follow_silence or follow_nothing), and
+        // whether the pattern it is on has played (one only picked while stopped is not gone back to).
+        uint8_t before = follow_nothing;
+        bool heard = false;
         uint32_t follow_at = 0;
         // Freeze plan F2b: the track's prints (none: it plays live), and ones unfrozen whose voices still fade; the
         // voices (`print`, at the top); whether the print plays the pattern now (its notes then sequence nothing on
@@ -723,6 +727,7 @@ private:
     // Roadmap P5: track t's follow action planned from where its pattern started (dice rolled now), and brought.
     void plan_follow(unsigned t);
     void follow(unsigned t);
+    void leave_pattern(unsigned t, unsigned to); // before track t goes to pattern `to`: what Return goes back to
     void stop_track(unsigned t); // a follow action's STOP, or off: what it holds lets go, and it is silent
     FollowDice dice;
     uint16_t scene_tempo = 0; // a scene's tempo waiting for the bar its patterns launch on (0 none)
