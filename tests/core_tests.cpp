@@ -4902,7 +4902,7 @@ void drum_program_pads() {
 }
 
 // A kit's velocity layers over an .xpm instrument's four: the pads it plays with (SimultTarget1-4) as one
-// instrument, in order, a chain once round, up to sixteen layers (see also mpc_program.cpp read_program()).
+// instrument, in order, a chain once round, where Pad Link does not play them (see also mpc_program.cpp read_program()).
 void drum_pad_simult() {
     auto hit = [](const std::string& name, int low, int high) {
         return KeygroupTags {{"Active", "True"}, {"SampleName", name}, {"VelStart", std::to_string(low)}, {"VelEnd", std::to_string(high)}};
@@ -4927,22 +4927,64 @@ void drum_pad_simult() {
     for (unsigned n = 0; n < 12; ++n) CHECK(keygroup_sample(*merged[n]) == std::string(order[n]) + ".WAV");
     CHECK(merged[8]->at("VelStart") == "0" && merged[11]->at("VelEnd") == "7"); // the last pad's velocities come through
 
-    // A loop round two pads stops once each has played, and the most layers leaves the rest out.
-    KeygroupInstrument a = pad(1, 0, 0), b = pad(2, 4, 60);
-    a.tags["SimultTarget1"] = "2";
+    // A loop round two pads stops once each has played, and a pad that does not fit whole in the most layers stays out.
+    KeygroupInstrument a = pad(1, 0, 0), b = pad(17, 4, 60);
+    a.tags["SimultTarget1"] = "17";
     b.tags["SimultTarget1"] = "1";
     std::vector<KeygroupInstrument*> loop {&a, &b};
     keygroup_merge_simult(loop);
     CHECK(keygroup_layers(a).size() == 8 && keygroup_layers(b).size() == 8);
-    std::vector<KeygroupInstrument> chain;
-    for (int n = 0; n < 5; ++n) {
-        chain.push_back(pad(n + 1, n * 4, n * 20));
-        if (n + 1 < 5) chain.back().tags["SimultTarget1"] = std::to_string(n + 2);
+    auto chain_of = [&](unsigned most) {
+        std::vector<KeygroupInstrument> chain;
+        for (int n = 0; n < 5; ++n) {
+            chain.push_back(pad(n * 16 + 1, n * 4, n * 20));
+            if (n + 1 < 5) chain.back().tags["SimultTarget1"] = std::to_string(n * 16 + 17);
+        }
+        std::vector<KeygroupInstrument*> chain_pads;
+        for (auto& instrument : chain) chain_pads.push_back(&instrument);
+        keygroup_merge_simult(chain_pads, most);
+        return keygroup_layers(chain[0]).size();
+    };
+    CHECK(chain_of(drum_simult_layers) == 20 && chain_of(10) == 8);
+
+    // A pad of the same bank is the kit's Pad Link, which plays it and what it plays with: none of them merged too.
+    KeygroupInstrument one = pad(1, 0, 0), two = pad(2, 4, 0), three = pad(17, 8, 0), four = pad(33, 12, 0);
+    one.tags["SimultTarget1"] = "2";
+    one.tags["SimultTarget2"] = "17";
+    one.tags["SimultTarget3"] = "33";
+    two.tags["SimultTarget1"] = "17";
+    std::vector<KeygroupInstrument*> bank {&one, &two, &three, &four};
+    CHECK(keygroup_pad_link(one) == 2 && keygroup_pad_link(two) == 0 && keygroup_pad_link(three) == 0);
+    keygroup_merge_simult(bank);
+    CHECK(keygroup_layers(one).size() == 8 && keygroup_sample(*keygroup_layers(one)[4]) == "s12.WAV"); // pad 33's alone
+    CHECK(keygroup_layers(two).size() == 8); // pad 17's, which the link then plays
+
+    // Another bank's pad keeps its tune, volume and pan on the layers it gives.
+    KeygroupInstrument head_pad = pad(1, 0, 0), low_pad = pad(17, 4, 0);
+    head_pad.tags["SimultTarget1"] = "17";
+    head_pad.tags["TuneCoarse"] = "2";
+    head_pad.tags["Volume"] = "0.8";
+    low_pad.tags["TuneCoarse"] = "-12";
+    low_pad.tags["Volume"] = "0.4";
+    low_pad.tags["Pan"] = "1.0";
+    std::vector<KeygroupInstrument*> tuned {&head_pad, &low_pad};
+    keygroup_merge_simult(tuned);
+    const auto given = keygroup_layers(head_pad);
+    CHECK(given.size() == 8 && given[0]->count("Pitch") == 0);
+    CHECK(std::atof(given[4]->at("Pitch").c_str()) == -14 && std::fabs(std::atof(given[4]->at("Volume").c_str()) - 0.25) < 1e-5);
+    CHECK(std::atof(given[4]->at("Pan").c_str()) == 1);
+
+    // One that cannot play as the head's layers stays out: another filter or envelope, or either pad cycling its layers.
+    for (const auto& [head_has, tag, value] : {std::make_tuple(false, "Cutoff", "0.3"), std::make_tuple(false, "VolumeAttack", "0.5"),
+                                               std::make_tuple(false, "ZonePlay", "0"), std::make_tuple(true, "ZonePlay", "0")}) {
+        KeygroupInstrument from = pad(1, 0, 0), to = pad(17, 4, 0);
+        from.tags["SimultTarget1"] = "17";
+        from.tags["FilterType"] = to.tags["FilterType"] = "2";
+        (head_has ? from : to).tags[tag] = value;
+        std::vector<KeygroupInstrument*> apart {&from, &to};
+        keygroup_merge_simult(apart);
+        CHECK(keygroup_layers(from).size() == 4);
     }
-    std::vector<KeygroupInstrument*> chain_pads;
-    for (auto& instrument : chain) chain_pads.push_back(&instrument);
-    keygroup_merge_simult(chain_pads);
-    CHECK(keygroup_layers(chain[0]).size() == 16);
 }
 
 // Laid out once and found again; chunks whole pages; the least lately played going first.

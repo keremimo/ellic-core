@@ -644,7 +644,7 @@ std::map<std::string, KeygroupInstrument> mpc_project_pads(const std::vector<uin
         if (!instruments) continue;
         for (int n = 0; n < std::min(instruments->size(), mpc_pads); ++n) {
             const auto& instrument = instruments->getReference(n);
-            if (sounding_layers(instrument) < 2) continue;
+            if (!sounding_layers(instrument)) continue;
             pads[std::to_string(t) + "." + std::to_string(n + 1)] = instrument_tags(instrument, n + 1, data_folder);
         }
     }

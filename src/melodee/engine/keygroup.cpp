@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <optional>
 #include <set>
+#include <tuple>
 
 namespace melodee {
 namespace {
@@ -236,38 +237,83 @@ std::vector<int> keygroup_simult_targets(const KeygroupInstrument& instrument) {
     return targets;
 }
 
+namespace {
+// Whether a linked pad's layers can play as `head`'s own: one hit plays by velocity on both, through the same
+// envelope, filter and sends. Its tune, volume and pan go on its layers (layer_over()), so they may differ.
+bool plays_as(const KeygroupInstrument& head, const KeygroupInstrument& other) {
+    auto settings = [](const KeygroupInstrument& instrument) {
+        PadSound pad;
+        KeygroupInstrument bare; // without its layers: the pad's own values alone
+        bare.tags = instrument.tags;
+        keygroup_pad(bare, 1.0, pad);
+        return std::make_tuple(pad.play, int_at(instrument.tags, "TriggerMode").value_or(-1) == 1, pad.attack, pad.decay, pad.sustain, pad.release,
+                               pad.decay_from_start, pad.velocity_sense, pad.filter, pad.cutoff, pad.resonance, pad.filter_amount,
+                               pad.filter_attack, pad.filter_decay, pad.filter_sustain, pad.filter_release, pad.sends);
+    };
+    auto by_velocity = [](const KeygroupInstrument& instrument) {
+        return int_at(instrument.tags, "ZonePlay").value_or(1) == 1 || keygroup_layers(instrument).size() < 2;
+    };
+    return by_velocity(head) && by_velocity(other) && settings(head) == settings(other);
+}
+
+// A linked pad's layer as one of `head`'s: the two pads' difference in tune, volume and pan on the layer.
+KeygroupTags layer_over(const KeygroupTags& head, const KeygroupTags& other, KeygroupTags layer) {
+    auto cents = [](const KeygroupTags& t) { return 100.0 * int_at(t, "TuneCoarse").value_or(0) + int_at(t, "TuneFine").value_or(0); };
+    auto volume = [](const KeygroupTags& t) { return std::max(number_at(t, "Volume").value_or(0.7079), 1e-3); };
+    auto pan = [](const KeygroupTags& t) { return number_at(t, "Pan").value_or(0.5); };
+    if (const double moved = cents(other) - cents(head); moved != 0) {
+        layer["Pitch"] = std::to_string((layer_cents(layer) + moved) / 100);
+        layer["TuneCoarse"] = layer["TuneFine"] = "0"; // in Pitch now, which at 0 leaves the tune to these
+    }
+    if (const double ratio = volume(other) / volume(head); ratio != 1) // a pad's volume is squared, a layer's is its gain
+        layer["Volume"] = std::to_string(number_at(layer, "Volume").value_or(1) * ratio * ratio);
+    if (const double moved = pan(other) - pan(head); moved != 0)
+        layer["Pan"] = std::to_string(std::clamp(pan(layer) + moved, 0.0, 1.0));
+    return layer;
+}
+} // namespace
+
+uint8_t keygroup_pad_link(const KeygroupInstrument& instrument) {
+    if (instrument.number < 1 || instrument.number > int(sampler_pads)) return 0;
+    return mpc_link(number_at(instrument.tags, "SimultTarget1").value_or(0), unsigned(instrument.number - 1));
+}
+
 void keygroup_merge_simult(const std::vector<KeygroupInstrument*>& instruments, unsigned most) {
-    most = std::max(1u, most);
-    std::map<int, KeygroupInstrument*> by_number;
-    std::map<const KeygroupInstrument*, std::vector<KeygroupTags>> own_layers; // before any merge
-    for (auto* instrument : instruments) {
-        if (!instrument) continue;
-        by_number.emplace(instrument->number, instrument);
-        own_layers.emplace(instrument, instrument->layers);
+    std::map<int, const KeygroupInstrument*> by_number;
+    std::vector<KeygroupInstrument> before; // as they were read: a merge takes a pad's own layers, not those it was given
+    before.reserve(instruments.size());
+    for (const auto* instrument : instruments) {
+        before.push_back(*instrument);
+        by_number.emplace(instrument->number, &before.back());
     }
     for (auto* head : instruments) {
-        if (!head) continue;
-        const auto targets = keygroup_simult_targets(*head);
-        if (targets.empty()) continue;
-        std::set<int> seen;
-        seen.insert(head->number);
-        std::vector<int> queue = targets;
-        unsigned total = unsigned(keygroup_layers(*head).size());
-        while (!queue.empty() && total < most) {
-            const int number = queue.front();
-            queue.erase(queue.begin());
-            if (!seen.insert(number).second) continue;
-            auto found = by_number.find(number);
-            if (found == by_number.end()) continue;
-            KeygroupInstrument view = *found->second; // its own layers, not a merge it picked up as a head
-            view.layers = own_layers[found->second];
-            for (const auto* layer : keygroup_layers(view)) {
-                if (total >= most) break;
-                head->layers.push_back(*layer);
-                ++total;
-            }
-            for (int more : keygroup_simult_targets(view)) queue.push_back(more);
+        auto targets = keygroup_simult_targets(*head);
+        if (targets.empty() || keygroup_layers(*head).empty()) continue;
+        std::set<int> seen {head->number};
+        // What Pad Link plays with the pad already, and what those pads play with them, each with its own settings.
+        std::vector<int> linked;
+        if (const unsigned link = keygroup_pad_link(*head)) linked.push_back((head->number - 1) / 16 * 16 + int(link));
+        for (size_t at = 0; at < linked.size(); ++at) {
+            if (!seen.insert(linked[at]).second) continue;
+            if (auto found = by_number.find(linked[at]); found != by_number.end())
+                for (int more : keygroup_simult_targets(*found->second)) linked.push_back(more);
         }
+        const KeygroupInstrument own = *by_number[head->number];
+        size_t total = keygroup_layers(own).size();
+        bool merged = false;
+        for (size_t at = 0; at < targets.size(); ++at) {
+            if (!seen.insert(targets[at]).second) continue;
+            auto found = by_number.find(targets[at]);
+            if (found == by_number.end()) continue;
+            const auto& other = *found->second;
+            for (int more : keygroup_simult_targets(other)) targets.push_back(more);
+            const auto layers = keygroup_layers(other);
+            if (layers.empty() || total + layers.size() > most || !plays_as(own, other)) continue;
+            for (const auto* layer : layers) head->layers.push_back(layer_over(own.tags, other.tags, *layer));
+            total += layers.size();
+            merged = true;
+        }
+        if (merged) head->tags["ZonePlay"] = "1"; // a pad of one layer may say Cycle: its linked layers go by velocity
     }
 }
 

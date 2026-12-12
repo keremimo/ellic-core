@@ -169,7 +169,7 @@ static void slice_instruments(const std::string& path, const std::vector<Keygrou
             const std::string name = keygroup_sample(layer);
             if (name.empty()) continue;
             const long n = std::lround(std::atof(index->second.c_str()));
-            if (n < 0) continue;
+            if (n < 0 || n >= 128) continue; // 128 the whole sample, 129 a region of its own: no file to read
             auto known = files.find(name);
             if (known == files.end()) {
                 auto found = found_beside(folder, name);
@@ -193,8 +193,7 @@ void resolve_program_slices(const std::string& path, KeygroupProgram& program) {
     slice_instruments(path, instruments);
 }
 
-// A drum kit's pads that play together (SimultTarget chains) as one instrument: its four-layer pads are the
-// four layers an .xpm gives each instrument, so a kit's more velocity layers go on the pad that starts the chain.
+// A drum kit's pads that play together (SimultTarget chains) and that Pad Link cannot reach, as one instrument.
 static void merge_program_pads(KeygroupProgram& program) {
     if (program.type != "Drum") return;
     std::vector<KeygroupInstrument*> instruments;
@@ -300,6 +299,7 @@ std::string import_mpc_program(const std::vector<uint8_t>& file, const std::stri
         if (slot < 0) { ++report.over_limit; continue; }
         auto& pad = track.pads[size_t(instrument.number - 1)];
         keygroup_pad(instrument, to_model, pad);
+        pad.link = keygroup_pad_link(instrument);
         pad.sample = uint16_t(slot);
         pad.colour = pad.kit_colour = colours[size_t(instrument.number - 1) % colours.size()];
         ++report.pads;
@@ -389,6 +389,7 @@ std::map<std::string, KeygroupInstrument> program_pads(const std::string& file, 
         std::map<std::string, std::vector<KeygroupInstrument*>> by_track;
         for (auto& entry : pads) by_track[entry.first.substr(0, entry.first.find('.'))].push_back(&entry.second);
         for (auto& entry : by_track) keygroup_merge_simult(entry.second);
+        for (auto at = pads.begin(); at != pads.end();) at = keygroup_layers(at->second).size() > 1 ? std::next(at) : pads.erase(at);
         slice_layers(file, pads); // a project pad's layers may name their slice as a program's do
     } else {
         KeygroupProgram program;

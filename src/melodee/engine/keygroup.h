@@ -41,13 +41,15 @@ std::vector<const KeygroupTags*> keygroup_layers(const KeygroupInstrument& instr
 // The file a layer plays, relative to the program's folder: its SampleName and ".WAV".
 std::string keygroup_sample(const KeygroupTags& layer);
 
-// The pads a drum pad plays with it: its SimultTarget1-4, then their own, in order, each once (an .xpm's
-// velocity layers spread over several four-layer pads). Empty when it links to none.
-constexpr unsigned drum_simult_layers = 16; // a pad's own four and the linked pads', more than an .xpm instrument holds
+// The pads a drum pad plays with it: its SimultTarget1-4 (1-128), each once. Empty when it links to none.
 std::vector<int> keygroup_simult_targets(const KeygroupInstrument& instrument);
-// Merge the sounding layers of those pads into each instrument that links to them, after its own, up to `most`
-// (16: more velocity layers than an .xpm instrument's four). A target pad keeps its own layers; a chain is
-// followed once round, a loop stops where a pad comes back. Nothing changes for a pad with no targets.
+// The first of them as the kit's Pad Link (PadSound::link): 1-16 a pad of the same bank, 0 none or another bank's.
+uint8_t keygroup_pad_link(const KeygroupInstrument& instrument);
+// A kit's velocity layers over an instrument's own are spread over pads that play together. Those Pad Link cannot
+// reach (another bank's, or a second target) give their sounding layers to the pad that links to them, after its
+// own, with their pad's tune, volume and pan: a pad whose envelope, filter, sends or play differ stays out, as does
+// one that does not fit whole in `most` layers. A target keeps its own layers; a chain is followed once round.
+constexpr unsigned drum_simult_layers = 64; // eight MPC 3 pads of eight
 void keygroup_merge_simult(const std::vector<KeygroupInstrument*>& instruments, unsigned most = drum_simult_layers);
 
 // A drum program's pad as a kit pad: level, pan, tune, play, mono, mute group,
