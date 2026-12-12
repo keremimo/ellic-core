@@ -10198,6 +10198,29 @@ void sample_roots() {
     for (int note : {60, 67, 60, 67}) { const auto t = tone(hz(note), 0.3, 6, 1); two.insert(two.end(), t.begin(), t.end()); }
     CHECK(!find_root(noise).found() && !find_root(phrase).found() && !find_root(two).found());
     CHECK(find_root(tone(hz(96), 1, 1, 0)).pitch_class == 0); // C7
+    // A hum through a microphone: its pitch wanders, the room's noise fills the pauses around it, rumble sits under it.
+    auto hum = [&](double note, double wander, double pause, double noise_level, double rumble_level) {
+        const size_t quiet = size_t(pause * 44100), body = 3 * 44100;
+        std::vector<float> x(body + 2 * quiet);
+        uint32_t random = 7;
+        double turn = 0, low = 0;
+        for (size_t n = 0; n < x.size(); ++n) {
+            random = random * 1664525u + 1013904223u;
+            const double white = double(int32_t(random)) / 2147483648.0, t = double(n) / 44100 - pause;
+            low += (white - low) * 0.002;
+            double v = noise_level * white + rumble_level * 31.6 * low;
+            if (n >= quiet && n < quiet + body) {
+                turn += 2 * M_PI * hz(note + wander * std::sin(2 * M_PI * 0.4 * t)) / 44100;
+                for (int h = 1; h <= 6; ++h) v += 0.1 * std::min({1.0, t / 0.1, (3 - t) / 0.1}) * std::sin(h * turn) / (h * h);
+            }
+            x[n] = float(v);
+        }
+        return find_root(x);
+    };
+    CHECK(hum(50, 0.8, 0, 0, 0).pitch_class == 2);     // D3, up to 80 cents either way
+    CHECK(hum(57, 0.2, 2, 0.02, 0).pitch_class == 9);  // A3, two seconds of the room before and after
+    CHECK(hum(53, 0.2, 0, 0, 0.15).pitch_class == 5);  // F3 over rumble
+    CHECK(!hum(53, 3, 0, 0, 0).found());               // a siren
     // Chord stabs: a minor chord never repeats exactly, so it is read as a chord, its root where the bass is.
     auto chord = [&](std::initializer_list<int> notes) {
         std::vector<float> x(66150);
