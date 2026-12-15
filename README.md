@@ -8,6 +8,18 @@ A product adds this repository as its `core/` submodule and includes
 `core.mk`, which lists the sources and the flags they need. See
 [AGENTS.md](AGENTS.md) for what belongs here and what does not.
 
+`engine/waveform_data.h` adds signed display analysis without changing the
+existing unsigned `Overview` API. On a non-audio/render thread, feed sequential
+source-frame blocks to `signed_wave_reduce` with caller-owned, value-initialized
+`SignedWaveBin` arrays (up to 512 columns per channel). Each bin retains actual
+first/last values and signed extrema with absolute source-frame positions;
+`signed_wave_merge` combines chronological bins for a product's cache. Empty
+bins remain explicit, and invalid or non-finite input returns `WaveformError`
+without changing that block's output. The product owns source lifetime,
+channel detection, caching, asynchronous requests and rendering. There is no
+allocation, file I/O, normalization or playback change in the reducer.
+`make test-waveform` runs its portable tests; the full core suite runs them too.
+
 Melodee is by Kerem Kiliç (Ellic Studio). The core's own code is under the
 MIT licence ([LICENSE](LICENSE)). It is built with JUCE, which has licences
 of its own: see [THIRD_PARTY.md](THIRD_PARTY.md) before shipping a binary.

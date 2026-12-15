@@ -102,6 +102,7 @@
 #include "melodee/engine/bounce.h"
 #include "melodee/engine/looper.h"
 #include "halfband_tests.h"
+#include "waveform_tests.h"
 #include <pthread.h>
 #include "tape_timeline_tests.h"
 #include <algorithm>
@@ -14313,6 +14314,7 @@ void stock_song() {
 static void* run_tests(void*) {
     tape_timeline_tests();
     halfband_tests();
+    waveform_tests();
     sample_cents_kept();
     xpj_document_round_trip();
     xpj_upgrade_layout();
