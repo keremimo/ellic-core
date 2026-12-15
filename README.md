@@ -20,6 +20,14 @@ channel detection, caching, asynchronous requests and rendering. There is no
 allocation, file I/O, normalization or playback change in the reducer.
 `make test-waveform` runs its portable tests; the full core suite runs them too.
 
+`SampleData::channels` describes the decoded source's represented channels
+(one or two), independently of `make_overview`'s existing unequal-sides flag.
+WAV and other audio readers retain their channel count; `adopt` and
+`SampleFill::begin` accept it as their final argument, defaulting to two for
+generic two-buffer PCM. Derived buffers pass the source count. Finalized
+captures are stereo, as is the unchanged `write_wav` output; a product that
+writes a derived sample must reflect that file's count in its display metadata.
+
 Melodee is by Kerem Kiliç (Ellic Studio). The core's own code is under the
 MIT licence ([LICENSE](LICENSE)). It is built with JUCE, which has licences
 of its own: see [THIRD_PARTY.md](THIRD_PARTY.md) before shipping a binary.

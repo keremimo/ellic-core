@@ -23,7 +23,7 @@ std::string read_wav(const std::string& path, SampleData& out, unsigned max_seco
     l.resize(reader.read(l.data(), r.data(), reader.frames()));
     r.resize(l.size());
     if (l.empty()) return "no audio";
-    adopt(out, std::move(l), std::move(r), reader.rate());
+    adopt(out, std::move(l), std::move(r), reader.rate(), reader.layout().channels);
     return {};
 }
 
@@ -115,12 +115,13 @@ uint32_t WavReader::read(float* left, float* right, uint32_t frames) {
 SampleFill::SampleFill() = default;
 SampleFill::~SampleFill() = default;
 
-void SampleFill::begin(SampleData& s, uint32_t frames, unsigned rate) {
+void SampleFill::begin(SampleData& s, uint32_t frames, unsigned rate, unsigned channels) {
     sample = &s;
     growth = std::make_shared<SampleGrowth>();
     s.growth = growth;
     s.multi = nullptr;
     s.rate = rate;
+    s.channels = channels;
     s.left.assign(frames, 0.0f); s.right.assign(frames, 0.0f);
     s.frames = frames;
     written = 0;
@@ -146,12 +147,13 @@ void SampleFill::finish() {
     sample = nullptr;
 }
 
-void adopt(SampleData& out, std::vector<float> left, std::vector<float> right, unsigned rate) {
+void adopt(SampleData& out, std::vector<float> left, std::vector<float> right, unsigned rate, unsigned channels) {
     const auto frames = std::min(left.size(), right.size());
     left.resize(frames); right.resize(frames);
     out.left = std::move(left); out.right = std::move(right);
     out.frames = uint32_t(frames);
     out.rate = rate;
+    out.channels = channels;
 }
 
 void resample(const float* left, const float* right, uint32_t frames, unsigned from, unsigned to,
@@ -285,7 +287,7 @@ void as_written(SampleData& s) {
 }
 
 std::string keep_capture(SampleData& s, unsigned rate, const std::string& path) {
-    adopt(s, std::move(s.left), std::move(s.right), rate);
+    adopt(s, std::move(s.left), std::move(s.right), rate, 2);
     as_written(s); // what plays is what the file holds: it reads back the same
     return path.empty() ? std::string() : write_wav(path, s);
 }

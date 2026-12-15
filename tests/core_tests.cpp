@@ -1570,6 +1570,39 @@ void effects() {
 void put32(std::ofstream& f, uint32_t v) { for (int n = 0; n < 4; ++n) f.put(char(v >> (8 * n))); }
 void put16(std::ofstream& f, uint16_t v) { f.put(char(v)); f.put(char(v >> 8)); }
 
+void source_channels() {
+    const std::string path = "/tmp/melodee-channels-" + std::to_string(::getpid()) + ".wav";
+    for (unsigned channels : {1u, 2u})
+        for (bool opposite : {false, true}) {
+            WavStream file;
+            CHECK(file.open(path, 48000, 32, 0, channels));
+            const float values[] {0.25f, opposite ? -0.25f : 0.25f, -0.5f, opposite ? 0.5f : -0.5f};
+            CHECK(file.add(values, 2) && file.close());
+            SampleData loaded;
+            CHECK(read_wav(path, loaded).empty() && loaded.channels == channels);
+            Overview overview;
+            CHECK(make_overview(loaded, overview) == (channels == 2 && opposite));
+            SampleData derived;
+            adopt(derived, {loaded.left[1]}, {loaded.right[1]}, loaded.rate, loaded.channels);
+            CHECK(derived.channels == channels && derived.left[0] == loaded.left[1] && derived.right[0] == loaded.right[1]);
+            SampleFill fill;
+            SampleData grown;
+            fill.begin(grown, loaded.frames, loaded.rate, loaded.channels);
+            fill.add(loaded.left.data(), loaded.right.data(), loaded.frames);
+            fill.finish();
+            CHECK(grown.channels == channels && grown.left == loaded.left && grown.right == loaded.right);
+        }
+    SampleData captured;
+    captured.channels = 1;
+    captured.left = {0.25f, -0.5f}; captured.right = captured.left;
+    CHECK(keep_capture(captured, 48000, path).empty() && captured.channels == 2);
+    SampleData reopened;
+    CHECK(read_wav(path, reopened).empty() && reopened.channels == 2 && reopened.left == captured.left && reopened.right == captured.right);
+    Overview overview;
+    CHECK(!make_overview(reopened, overview)); // identical stereo still keeps the old unsigned flag
+    std::remove(path.c_str());
+}
+
 // The browser's preview read a piece at a time: WavReader's pieces filled into a SampleFill make read_wav()'s sample to
 // the bit, at every file rate (its own frames, never converted), published as they land; a fill stopped short is cut
 // there; and a voice on a sample still being read plays what has landed, waits silent at its edge, goes on when more
@@ -1595,13 +1628,13 @@ void preview_progressive() {
         write(k.rate, k.channels, k.bits, k.rate * 13 / 10);
         SampleData whole;
         CHECK(read_wav(path, whole, 60, nullptr).empty());
-        CHECK(whole.rate == k.rate && whole.frames == k.rate * 13 / 10 && whole.left.size() == whole.frames); // its own frames
+        CHECK(whole.rate == k.rate && whole.channels == k.channels && whole.frames == k.rate * 13 / 10 && whole.left.size() == whole.frames); // its own frames
         CHECK(whole.model_frames() == uint32_t(std::llround(whole.frames * 44100.0 / k.rate)));
         WavReader reader;
         CHECK(reader.open(path, 60).empty() && reader.rate() == k.rate && reader.frames() == k.rate * 13 / 10);
         SampleData grown;
         SampleFill fill;
-        fill.begin(grown, reader.frames(), reader.rate());
+        fill.begin(grown, reader.frames(), reader.rate(), reader.layout().channels);
         CHECK(grown.growth && grown.frames == whole.frames && grown.rate == whole.rate && grown.left.size() == whole.left.size());
         std::vector<float> l(777), r(777);
         uint32_t landed = 0, got;
@@ -1616,6 +1649,7 @@ void preview_progressive() {
         CHECK(!fill.filling() && grown.growth->whole.load() && !grown.growth->cut.load());
         CHECK(grown.growth->frames.load() == grown.frames);
         CHECK(grown.left == whole.left && grown.right == whole.right);
+        CHECK(grown.channels == whole.channels);
     }
     { // Stopped after a piece: cut where it got to, the rest silent.
         write(48000, 2, 16, 48000);
@@ -14440,6 +14474,7 @@ static void* run_tests(void*) {
     recording();
     recall_lengths();
     preview_progressive();
+    source_channels();
     effects();
     arrange();
     audio_takes();
