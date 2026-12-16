@@ -20,6 +20,12 @@ channel detection, caching, asynchronous requests and rendering. There is no
 allocation, file I/O, normalization or playback change in the reducer.
 `make test-waveform` runs its portable tests; the full core suite runs them too.
 
+Pattern names belong to individual tracks' patterns and are saved as sparse
+`PNAM` project sections. Old projects load unnamed; older Melodee builds skip
+these sections and can play the project, but saving it in an older build loses
+the names. Per-track pattern names are not preserved by Standard MIDI or
+MPC-project import/export.
+
 `SampleData::channels` describes the decoded source's represented channels
 (one or two), independently of `make_overview`'s existing unequal-sides flag.
 WAV and other audio readers retain their channel count; `adopt` and

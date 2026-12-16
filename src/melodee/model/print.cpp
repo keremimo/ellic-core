@@ -85,12 +85,14 @@ uint64_t print_hash(const Project& project, const PatternBank& bank, const std::
     for (unsigned e = 0; e < max_plugins; ++e)
         if (project.plugins[e].used()) used[e] = states[e];
     auto bytes = save_project(project, bank, &used);
-    // Without the sequence links (SEQL): which pattern plays in which scene, and the mutes kept there, are not the
-    // print's sound, and the hashes stay those of prints made before links.
+    // Neither sequence links nor pattern names change the sound of a print.
     for (size_t at = 8; at + 8 <= bytes.size();) {
         size_t size = size_t(bytes[at + 4]) | size_t(bytes[at + 5]) << 8 | size_t(bytes[at + 6]) << 16 | size_t(bytes[at + 7]) << 24;
         if (at + 8 + size > bytes.size()) break;
-        if (std::memcmp(bytes.data() + at, "SEQL", 4) == 0) { bytes.erase(bytes.begin() + long(at), bytes.begin() + long(at + 8 + size)); break; }
+        if (std::memcmp(bytes.data() + at, "SEQL", 4) == 0 || std::memcmp(bytes.data() + at, "PNAM", 4) == 0) {
+            bytes.erase(bytes.begin() + long(at), bytes.begin() + long(at + 8 + size));
+            continue;
+        }
         at += 8 + size;
     }
     bytes.push_back(uint8_t(tap));

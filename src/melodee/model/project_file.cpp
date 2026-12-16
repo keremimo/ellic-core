@@ -322,6 +322,11 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         w.end(at);
         for (unsigned p = 0; p < pattern_count; ++p) { // each pattern's notes, on the TPQN clock
             const auto& pattern = patterns.at[t][p];
+            if (!pattern.name.empty()) {
+                at = w.begin("PNAM");
+                w.u8(1); w.u8(t); w.u8(p); w.text(pattern.name.c_str());
+                w.end(at);
+            }
             bool plain = pattern.length == 16 * sixteenth_ticks && pattern.division == Division::Sixteenth && pattern.events.empty() &&
                          pattern.motion.empty() && pattern.lanes.empty() && pattern.feel == Feel {} && pattern.euclids.empty() &&
                          pattern.punches.empty() && !pattern.program && !pattern.follow.on() && pattern.free && pattern.tempos.empty(); // not written: an empty Free pattern of a bar
@@ -1223,6 +1228,7 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
     bool links_known = false;     // SEQL: saved since sequence links
     bool mutes_known = false;     // SEQL version 2: saved since scenes keep mutes
     std::array<std::bitset<pattern_count>, track_count> played_on; // KEPT: patterns whose punches may reach past their end
+    std::array<std::bitset<pattern_count>, track_count> pattern_names;
     if (data.size() < 8 || std::memcmp(data.data(), magic, 8)) return "not a Melodee project";
     auto project = std::make_unique<Project>();
     auto patterns = std::make_unique<PatternBank>();
@@ -1269,6 +1275,18 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             tr.levels = r.u8() != 0; tr.levels_pad = uint8_t(r.u8() % sampler_pads); tr.levels_kind = uint8_t(r.u8() % 6); // LevelsKind: Velocity, Scale, Tune, Filter, Loop, Zones
             unsigned used = r.u8();
             for (unsigned k = 0; k < used && r.ok; ++k) read_pad(r, tr.pads.data(), sampler_pads);
+        } else if (name == "PNAM") {
+            const unsigned version = r.u8();
+            if (!r.ok) return "damaged section PNAM";
+            if (version != 1) continue;
+            const unsigned t = r.u8(), p = r.u8(), length = r.u8();
+            if (!r.ok || t >= track_count || p >= pattern_count || !length || length > PatternName::max_bytes
+                || pattern_names[t].test(p)) return "damaged section PNAM";
+            std::array<char, name_length> text {};
+            for (unsigned k = 0; k < length; ++k) text[k] = char(r.u8());
+            if (!r.ok || !r.done() || !patterns->at[t][p].name.set(std::string_view(text.data(), length)))
+                return "damaged section PNAM";
+            pattern_names[t].set(p);
         } else if (name == "PVER") {
             file_version = r.u8();
         } else if (name == "TPQN") { // before any section with ticks in it

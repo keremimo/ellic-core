@@ -75,6 +75,7 @@
 #include "melodee/model/lane_value.h"
 #include "melodee/model/scales.h"
 #include "melodee/model/stock_song.h"
+#include "melodee/model/scene_links.h"
 #include "melodee/shell/capture_ring.h"
 #include "melodee/shell/record_place.h"
 #include "melodee/engine/voice_tap.h"
@@ -1569,6 +1570,83 @@ void effects() {
 }
 void put32(std::ofstream& f, uint32_t v) { for (int n = 0; n < 4; ++n) f.put(char(v >> (8 * n))); }
 void put16(std::ofstream& f, uint16_t v) { f.put(char(v)); f.put(char(v >> 8)); }
+
+void pattern_names() {
+    PatternName name;
+    CHECK(name.empty() && name.set("Caf\xc3\xa9"));
+    CHECK(std::string(name.c_str()) == "Caf\xc3\xa9");
+    const auto kept = name;
+    for (const std::string& bad : {std::string(24, 'X'), std::string("x\0y", 3), std::string("x\n"),
+            std::string("\xc0\x80"), std::string("\xc2\x80"), std::string("\xed\xa0\x80"), std::string("\xf4\x90\x80\x80"),
+            std::string("\xe2\x82"), std::string("\x80")})
+        CHECK(!name.set(bad) && name == kept);
+    CHECK(name.set(std::string(23, 'X')) && std::strlen(name.c_str()) == 23);
+    CHECK(name.set("") && name.empty());
+
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    auto back = std::make_unique<Project>();
+    auto restored = std::make_unique<PatternBank>();
+    const auto old = save_project(*project, *bank);
+    CHECK(bank->at[0][0].name.set("Caf\xc3\xa9"));
+    CHECK(bank->at[0][0].empty() && bank->at[0][0].is_free());
+    CHECK(bank->at[1][0].name.set("Different"));
+    CHECK(bank->at[15][127].name.set(std::string(23, 'Z')));
+    const auto named = save_project(*project, *bank);
+    CHECK(load_project(named, *back, *restored).empty());
+    CHECK(restored->at[0][0] == bank->at[0][0] && restored->at[1][0] == bank->at[1][0]
+        && restored->at[15][127] == bank->at[15][127]);
+    CHECK(restored->at[0][0].empty() && restored->at[0][0].is_free());
+    CHECK(load_project(old, *back, *restored).empty() && restored->at[0][0].name.empty());
+    CHECK(save_project(*back, *restored) == old);
+
+    Pattern copied = bank->at[0][0], previous = copied;
+    CHECK(copied.name.set("Copy") && copied != previous);
+    copied = previous; // the value copied by duplicate and restored by undo
+    CHECK(copied == previous && std::string(copied.name.c_str()) == "Caf\xc3\xa9");
+    put(copied, 0, 60, 100);
+    CHECK(copied.clear_notes_and_motion() && copied.name == previous.name);
+    copied = Pattern {};
+    CHECK(copied.name.empty());
+    CHECK(!blank_pattern(bank->at[0][0]) && blank_pattern(bank->at[0][1]));
+    CHECK(free_pattern(*project, *bank, 0, 127, 0) == 1);
+    CHECK(capture_into(bank->at[0], 0) == 1);
+    CHECK(stock_song_target(*project, *bank) == 1);
+    bank->clear();
+    CHECK(bank->at[0][0].name.empty() && bank->at[15][127].name.empty());
+
+    auto section = [](std::initializer_list<uint8_t> body) {
+        std::vector<uint8_t> out {'P','N','A','M', uint8_t(body.size()), 0, 0, 0};
+        out.insert(out.end(), body.begin(), body.end());
+        return out;
+    };
+    auto reject = [&](std::initializer_list<uint8_t> body) {
+        auto data = old;
+        auto extra = section(body);
+        data.insert(data.end(), extra.begin(), extra.end());
+        back->tempo = 987;
+        CHECK(restored->at[2][3].name.set("untouched"));
+        CHECK(!load_project(data, *back, *restored).empty());
+        CHECK(back->tempo == 987 && std::string(restored->at[2][3].name.c_str()) == "untouched");
+    };
+    reject({1, 16, 0, 1, 'X'});
+    reject({1, 0, 128, 1, 'X'});
+    reject({1, 0, 0, 0});
+    reject({1, 0, 0, 24});
+    reject({1, 0, 0, 2, 'X'});
+    reject({1, 0, 0, 1, 0});
+    reject({1, 0, 0, 2, 0xc0, 0x80});
+    reject({1, 0, 0, 1, 'X', 'Y'});
+    auto duplicate = old;
+    auto extra = section({1, 2, 3, 1, 'X'});
+    duplicate.insert(duplicate.end(), extra.begin(), extra.end());
+    duplicate.insert(duplicate.end(), extra.begin(), extra.end());
+    CHECK(!load_project(duplicate, *back, *restored).empty() && back->tempo == 987);
+    auto future = old;
+    auto later = section({2});
+    future.insert(future.end(), later.begin(), later.end());
+    CHECK(load_project(future, *back, *restored).empty() && restored->at[2][3].name.empty());
+}
 
 void source_channels() {
     const std::string path = "/tmp/melodee-channels-" + std::to_string(::getpid()) + ".wav";
@@ -9171,6 +9249,13 @@ void prints_f2a() {
     }
     CHECK(!changed([](Project& p, PatternBank&) { p.tracks[0].mix.mute = true; p.tracks[1].mix.solo = true; }));
     CHECK(!changed([](Project& p, PatternBank&) { p.tracks[0].set_name("Drums"); p.tracks[0].last_pad = 7; p.name[0] = 'X'; }));
+    CHECK(!changed([](Project&, PatternBank& b) { CHECK(b.at[0][3].name.set("Named")); }));
+    {
+        auto b = std::make_unique<PatternBank>(*bank);
+        const auto before = print_hash(*project, *b, states, PrintTap::PostFx, PrintTail::Loop, 48000);
+        CHECK(b->at[0][3].name.set("One") && b->at[1][1].name.set("Two"));
+        CHECK(print_hash(*project, *b, states, PrintTap::PostFx, PrintTail::Loop, 48000) == before);
+    }
     CHECK(!changed([](Project&, PatternBank& b) { put(b.at[1][0], 1, uint8_t(sampler_first_note), 50); }));     // another track's notes
     CHECK(!changed([](Project&, PatternBank& b) { put(b.at[0][0], 5, uint8_t(sampler_first_note), 50); }));     // another pattern
     CHECK(!changed([](Project& p, PatternBank&) { p.buses[0].fx.slots[0].params[0] = 10; p.master.slots[0] = {uint8_t(EffectKind::Drive), false, {}}; }));
@@ -14475,6 +14560,7 @@ static void* run_tests(void*) {
     recall_lengths();
     preview_progressive();
     source_channels();
+    pattern_names();
     effects();
     arrange();
     audio_takes();

@@ -4,6 +4,7 @@
 #include "melodee/model/audio_track.h"
 #include "melodee/model/follow.h"
 #include "melodee/model/limits.h"
+#include "melodee/model/pattern_name.h"
 #include "melodee/model/trig.h"
 #include <algorithm>
 #include <array>
@@ -270,6 +271,7 @@ struct PatternTempo {
 constexpr unsigned max_pattern_tempos = 256;
 
 struct Pattern {
+    PatternName name;                       // the track's name for this pattern; empty uses its bank/number
     uint32_t length = 16 * sixteenth_ticks; // ticks
     Division division = Division::Sixteenth; // Q
     std::vector<Event> events;               // by tick, then key
@@ -297,7 +299,7 @@ struct Pattern {
     bool operator==(const Pattern& o) const {
         return length == o.length && division == o.division && events == o.events && motion == o.motion && lanes == o.lanes &&
                feel == o.feel && euclids == o.euclids && punches == o.punches && follow == o.follow && program == o.program &&
-               audio == o.audio && is_free() == o.is_free() && tempos == o.tempos;
+               audio == o.audio && is_free() == o.is_free() && tempos == o.tempos && name == o.name;
     }
     bool operator!=(const Pattern& o) const { return !(*this == o); }
     // The first event at or after `tick`.
