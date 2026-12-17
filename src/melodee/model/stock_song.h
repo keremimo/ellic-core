@@ -97,7 +97,8 @@ inline unsigned stock_song_lay(Project& project, const PatternBank& bank, unsign
 inline int stock_song_target(const Project& project, const PatternBank& bank) {
     for (unsigned p = 0; p < pattern_count; ++p) {
         bool free = !project.pattern_tempo[p];
-        for (unsigned t = 0; t < track_count && free; ++t) free = bank.at[t][p].empty() && bank.at[t][p].tempos.empty();
+        for (unsigned t = 0; t < track_count && free; ++t)
+            free = bank.at[t][p].name.empty() && bank.at[t][p].empty() && bank.at[t][p].tempos.empty();
         for (unsigned n = 0; n < project.stock_song.count && free; ++n) free = project.stock_song.steps[n] % pattern_count != p;
         if (free) return int(p);
     }

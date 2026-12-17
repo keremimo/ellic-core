@@ -39,6 +39,7 @@ struct SampleData {
     std::vector<float> left, right; // at `rate`
     uint32_t frames = 0;            // of `left` and `right`, or of `stream`
     unsigned rate = 44100;          // Hz: the file's own, or the capture's
+    unsigned channels = 2;         // represented source channels (1 or 2), not whether their values differ
     std::shared_ptr<Multisample> multi; // a multisampled instrument: no frames of its own, its zones' instead
     std::shared_ptr<SampleGrowth> growth; // still being read (SampleFill); none: all of it is there
     // A long WAV read in place from the card (engine/stream_pager.h), `left` and `right` empty: a voice reads the
@@ -63,8 +64,10 @@ struct SampleData {
 void resample(const float* left, const float* right, uint32_t frames, unsigned from, unsigned to,
               std::vector<float>& out_left, std::vector<float>& out_right);
 // Frames read or recorded at `rate` Hz as `sample`, kept as they are. Takes the vectors (by value: the sample's own
-// may be moved in).
-void adopt(SampleData& sample, std::vector<float> left, std::vector<float> right, unsigned rate);
+// may be moved in). `channels`: the decoded source's count; generic two-buffer
+// PCM is stereo, even when both sides are identical. A derived sample passes
+// its source's count. This metadata does not change the two playback buffers.
+void adopt(SampleData& sample, std::vector<float> left, std::vector<float> right, unsigned rate, unsigned channels = 2);
 
 // What a file says of itself, beyond its frames: its rate and sides, and the
 // first loop of its smpl chunk (frames at its own rate, end past the last; -1 none), and that chunk's MIDI
@@ -132,7 +135,7 @@ public:
     SampleFill(const SampleFill&) = delete;
     SampleFill& operator=(const SampleFill&) = delete;
     // `frames` to come at `rate` Hz: `sample` laid out for them, silent, nothing landed.
-    void begin(SampleData& sample, uint32_t frames, unsigned rate);
+    void begin(SampleData& sample, uint32_t frames, unsigned rate, unsigned channels = 2);
     // The next frames from the file; any past the `frames` begun with are left out.
     void add(const float* left, const float* right, uint32_t frames);
     // The end: the sample is whole, or, short of the frames begun with (the file ran out early, or it is no longer
@@ -160,7 +163,9 @@ std::string write_wav(const std::string& path, const SampleData& sample);
 // unchanged when it writes 32-bit float. What plays is then what the file holds, to the bit.
 void as_written(SampleData& sample);
 // A capture (a take, Audio Recall, a render), its `left` and `right` at `rate` Hz, as a sample at that rate: kept as a
-// file holds it (as_written) and written to `path` (not when empty). write_wav's error, if any.
+// file holds it (as_written) and written to `path` (not when empty). Captures
+// have two represented channels, as write_wav's stereo output does.
+// write_wav's error, if any.
 std::string keep_capture(SampleData& sample, unsigned rate, const std::string& path);
 // Stereo 32-bit float at `rate` Hz written as it comes (the song's mixdown,
 // kept whole however loud): open, add interleaved stereo frames, then close,

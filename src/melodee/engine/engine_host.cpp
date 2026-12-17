@@ -3901,7 +3901,9 @@ void EngineHost::run_live(uint8_t target, float* left, float* right, unsigned fr
 
 void EngineHost::start_flex() {
     const auto& info = flex_beat(flex_pad);
-    flex.start(info.kind, flex_mix / 100.0f, bar_length(), bar_length() / (4u << info.grid), 1);
+    // Stop slows over four grid steps: one eighth note is half a quarter, independent of the bar's signature.
+    const double grid = info.kind == PunchKind::Stop ? quarter_samples() / 8 : bar_length() / (4u << info.grid);
+    flex.start(info.kind, flex_mix / 100.0f, bar_length(), grid, 1);
     flex_left = bar_length();
     flex_waiting = false;
     flex_now.store(flex_pad, std::memory_order_relaxed);
