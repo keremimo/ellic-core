@@ -2988,6 +2988,76 @@ void pad_fx_and_flex() {
     }
 }
 
+// Tape Stop is an eighth note regardless of the bar; saved Motion picks the same pad as a live pick.
+void flex_tape_stop_duration() {
+    constexpr unsigned block = 128, rate = 44100;
+    for (const auto& setting : {std::pair<unsigned, unsigned>{1200, 3}, {900, 2}, {1500, 11}}) {
+        for (bool motion : {false, true}) {
+            auto project = std::make_unique<Project>();
+            auto bank = std::make_unique<PatternBank>();
+            project->tempo = setting.first;
+            project->signature = uint8_t(setting.second);
+            load_sound(project->tracks[0], EngineKind::Sampler, 0);
+            MotionPoint point;
+            point.tick = ticks_per_quarter; point.param = motion_flex; point.value = 1;
+            if (motion) CHECK(bank->at[0][0].write_motion(point));
+            auto bytes = save_project(*project, *bank);
+            // An older project without Flex settings still plays its existing Motion.
+            if (motion) for (size_t n = 0; n + 4 <= bytes.size(); ++n)
+                if (std::memcmp(&bytes[n], "PFXP", 4) == 0) std::memcpy(&bytes[n], "XXXX", 4);
+            auto loaded = std::make_unique<Project>();
+            auto loaded_bank = std::make_unique<PatternBank>();
+            CHECK(load_project(bytes, *loaded, *loaded_bank).empty());
+            if (motion) CHECK(loaded_bank->at[0][0].point_at(ticks_per_quarter, motion_flex, 0));
+            auto host = std::make_unique<EngineHost>();
+            host->load(*loaded, *loaded_bank);
+            host->set_audio_format(rate, block);
+            host->send({Command::Type::RecordSource, uint8_t(InputSource::Rear)});
+            host->send({Command::Type::Monitor, 0, 0, 0, 1});
+            std::vector<int32_t> input(block * 2, int32_t(0.25 * 2147483647)), output(block * 2);
+            auto render = [&] { host->render(output.data(), block, 1, input.data()); };
+            for (unsigned n = 0; n < 20; ++n) render();
+            const double normal = output[0];
+            CHECK(normal > 100000);
+            if (motion) host->send({Command::Type::Play});
+            else host->send({Command::Type::FlexBeat, 0, 0, 0, 1});
+            unsigned waited = 0;
+            do { render(); ++waited; } while (host->flex_playing() != 1 && waited < 500);
+            CHECK(host->flex_playing() == 1);
+            std::vector<double> samples;
+            const unsigned duration = unsigned(std::lround(rate * 300.0 / setting.first));
+            while (samples.size() < duration + 2 * block) {
+                for (unsigned f = 0; f < block; ++f) samples.push_back(output[f * 2] / normal);
+                render();
+            }
+            CHECK(samples[duration / 2] > 0.95);
+            CHECK(samples[duration * 7 / 8] > 0.40 && samples[duration * 7 / 8] < 0.60);
+            CHECK(std::fabs(samples[duration + block]) < 0.01);
+        }
+    }
+    // At halfway through the slowdown, a ramp has advanced by 3/8 of its duration, not 1/2.
+    constexpr unsigned duration = 11025;
+    Punch tape;
+    tape.start(PunchKind::Stop, 1, 88200, duration / 4.0, 0);
+    std::vector<float> ramp(duration), right(duration);
+    for (unsigned n = 0; n < duration; ++n) ramp[n] = right[n] = float(n) / duration;
+    tape.process(ramp.data(), right.data(), duration);
+    CHECK(std::fabs(ramp[duration / 2] - 0.375f) < 0.001f);
+    // Pad FX Stop retains its four grid steps, and the Flex pad mappings stay unchanged.
+    CHECK(flex_beat(1).kind == PunchKind::Stop && flex_beat(3).kind == PunchKind::Half && punch_on_pad(0, 6) == int(PunchKind::Stop));
+    Punch stop;
+    constexpr double bar = 88200, grid = bar / 8;
+    stop.start(PunchKind::Stop, 1, bar, grid, 0);
+    std::vector<float> l(unsigned(grid * 2), 0.25f), r = l;
+    stop.process(l.data(), r.data(), unsigned(l.size()));
+    CHECK(l[unsigned(grid)] > 0.24f && l[unsigned(grid * 1.9)] > 0.24f);
+    Punch half;
+    half.start(flex_beat(3).kind, 1, bar, bar / 16, 0);
+    std::fill(l.begin(), l.end(), 0.25f); r = l;
+    half.process(l.data(), r.data(), unsigned(l.size()));
+    CHECK(l[duration + block] > 0.24f);
+}
+
 // MTC in (parity phase 9b): generated time code at each rate, read, settled, followed through jitter, a jump, a lost
 // piece, Stop and running backwards; then the engine host placing the patterns and the song and keeping them on time.
 struct Qf { uint8_t data; uint64_t ns; double seconds; };
@@ -14547,6 +14617,7 @@ static void* run_tests(void*) {
     rate_constants();
     mtc_in();
     pad_fx_and_flex();
+    flex_tape_stop_duration();
     onset_hits();
     sample_roots();
     beat_grid();
