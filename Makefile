@@ -13,7 +13,13 @@ JUCE_SOURCES := $(shell grep -l juce $(CORE_SOURCES))
 TEST_SOURCES := $(filter-out $(JUCE_SOURCES),$(CORE_SOURCES)) tests/core_tests.cpp
 TEST_OBJECTS := $(patsubst %.cpp,build/obj/%.o,$(TEST_SOURCES))
 
-.PHONY: test test-tape
+.PHONY: test test-tape test-waveform
+test-waveform: build/waveform-tests
+	build/waveform-tests
+build/waveform-tests: tests/waveform_tests.cpp tests/waveform_tests.h src/melodee/engine/waveform_data.h src/melodee/engine/waveform_data.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CORE_CPPFLAGS) $(CXXFLAGS) tests/waveform_tests.cpp src/melodee/engine/waveform_data.cpp -o $@
+
 test-tape: build/tape-timeline-tests
 	build/tape-timeline-tests
 build/tape-timeline-tests: tests/tape_timeline_tests.cpp tests/tape_timeline_tests.h src/melodee/engine/tape_timeline.h src/melodee/engine/tape_pages.h tests/halfband_tests.h src/melodee/engine/halfband.h

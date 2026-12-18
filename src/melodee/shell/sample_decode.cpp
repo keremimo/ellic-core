@@ -47,7 +47,7 @@ std::string read_audio(const std::string& path, SampleData& out, unsigned max_se
     r.resize(l.size());
     if (reader.failed()) return "cannot read it";
     if (l.empty()) return "no audio";
-    adopt(out, std::move(l), std::move(r), reader.rate()); // at its own rate, as read_wav keeps it
+    adopt(out, std::move(l), std::move(r), reader.rate(), reader.channels()); // at its own rate, as read_wav keeps it
     return {};
 }
 

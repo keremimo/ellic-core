@@ -85,6 +85,7 @@
 #include "melodee/model/lane_value.h"
 #include "melodee/model/scales.h"
 #include "melodee/model/stock_song.h"
+#include "melodee/model/scene_links.h"
 #include "melodee/shell/capture_ring.h"
 #include "melodee/shell/record_place.h"
 #include "melodee/engine/voice_tap.h"
@@ -112,6 +113,7 @@
 #include "melodee/engine/bounce.h"
 #include "melodee/engine/looper.h"
 #include "halfband_tests.h"
+#include "waveform_tests.h"
 #include <pthread.h>
 #include "tape_timeline_tests.h"
 #include <algorithm>
@@ -1583,6 +1585,116 @@ void effects() {
 void put32(std::ofstream& f, uint32_t v) { for (int n = 0; n < 4; ++n) f.put(char(v >> (8 * n))); }
 void put16(std::ofstream& f, uint16_t v) { f.put(char(v)); f.put(char(v >> 8)); }
 
+void pattern_names() {
+    PatternName name;
+    CHECK(name.empty() && name.set("Caf\xc3\xa9"));
+    CHECK(std::string(name.c_str()) == "Caf\xc3\xa9");
+    const auto kept = name;
+    for (const std::string& bad : {std::string(24, 'X'), std::string("x\0y", 3), std::string("x\n"),
+            std::string("\xc0\x80"), std::string("\xc2\x80"), std::string("\xed\xa0\x80"), std::string("\xf4\x90\x80\x80"),
+            std::string("\xe2\x82"), std::string("\x80")})
+        CHECK(!name.set(bad) && name == kept);
+    CHECK(name.set(std::string(23, 'X')) && std::strlen(name.c_str()) == 23);
+    CHECK(name.set("") && name.empty());
+
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    auto back = std::make_unique<Project>();
+    auto restored = std::make_unique<PatternBank>();
+    const auto old = save_project(*project, *bank);
+    CHECK(bank->at[0][0].name.set("Caf\xc3\xa9"));
+    CHECK(bank->at[0][0].empty() && bank->at[0][0].is_free());
+    CHECK(bank->at[1][0].name.set("Different"));
+    CHECK(bank->at[15][127].name.set(std::string(23, 'Z')));
+    const auto named = save_project(*project, *bank);
+    CHECK(load_project(named, *back, *restored).empty());
+    CHECK(restored->at[0][0] == bank->at[0][0] && restored->at[1][0] == bank->at[1][0]
+        && restored->at[15][127] == bank->at[15][127]);
+    CHECK(restored->at[0][0].empty() && restored->at[0][0].is_free());
+    CHECK(load_project(old, *back, *restored).empty() && restored->at[0][0].name.empty());
+    CHECK(save_project(*back, *restored) == old);
+
+    Pattern copied = bank->at[0][0], previous = copied;
+    CHECK(copied.name.set("Copy") && copied != previous);
+    copied = previous; // the value copied by duplicate and restored by undo
+    CHECK(copied == previous && std::string(copied.name.c_str()) == "Caf\xc3\xa9");
+    put(copied, 0, 60, 100);
+    CHECK(copied.clear_notes_and_motion() && copied.name == previous.name);
+    copied = Pattern {};
+    CHECK(copied.name.empty());
+    CHECK(!blank_pattern(bank->at[0][0]) && blank_pattern(bank->at[0][1]));
+    CHECK(free_pattern(*project, *bank, 0, 127, 0) == 1);
+    CHECK(capture_into(bank->at[0], 0) == 1);
+    CHECK(stock_song_target(*project, *bank) == 1);
+    bank->clear();
+    CHECK(bank->at[0][0].name.empty() && bank->at[15][127].name.empty());
+
+    auto section = [](std::initializer_list<uint8_t> body) {
+        std::vector<uint8_t> out {'P','N','A','M', uint8_t(body.size()), 0, 0, 0};
+        out.insert(out.end(), body.begin(), body.end());
+        return out;
+    };
+    auto reject = [&](std::initializer_list<uint8_t> body) {
+        auto data = old;
+        auto extra = section(body);
+        data.insert(data.end(), extra.begin(), extra.end());
+        back->tempo = 987;
+        CHECK(restored->at[2][3].name.set("untouched"));
+        CHECK(!load_project(data, *back, *restored).empty());
+        CHECK(back->tempo == 987 && std::string(restored->at[2][3].name.c_str()) == "untouched");
+    };
+    reject({1, 16, 0, 1, 'X'});
+    reject({1, 0, 128, 1, 'X'});
+    reject({1, 0, 0, 0});
+    reject({1, 0, 0, 24});
+    reject({1, 0, 0, 2, 'X'});
+    reject({1, 0, 0, 1, 0});
+    reject({1, 0, 0, 2, 0xc0, 0x80});
+    reject({1, 0, 0, 1, 'X', 'Y'});
+    auto duplicate = old;
+    auto extra = section({1, 2, 3, 1, 'X'});
+    duplicate.insert(duplicate.end(), extra.begin(), extra.end());
+    duplicate.insert(duplicate.end(), extra.begin(), extra.end());
+    CHECK(!load_project(duplicate, *back, *restored).empty() && back->tempo == 987);
+    auto future = old;
+    auto later = section({2});
+    future.insert(future.end(), later.begin(), later.end());
+    CHECK(load_project(future, *back, *restored).empty() && restored->at[2][3].name.empty());
+}
+
+void source_channels() {
+    const std::string path = "/tmp/melodee-channels-" + std::to_string(::getpid()) + ".wav";
+    for (unsigned channels : {1u, 2u})
+        for (bool opposite : {false, true}) {
+            WavStream file;
+            CHECK(file.open(path, 48000, 32, 0, channels));
+            const float values[] {0.25f, opposite ? -0.25f : 0.25f, -0.5f, opposite ? 0.5f : -0.5f};
+            CHECK(file.add(values, 2) && file.close());
+            SampleData loaded;
+            CHECK(read_wav(path, loaded).empty() && loaded.channels == channels);
+            Overview overview;
+            CHECK(make_overview(loaded, overview) == (channels == 2 && opposite));
+            SampleData derived;
+            adopt(derived, {loaded.left[1]}, {loaded.right[1]}, loaded.rate, loaded.channels);
+            CHECK(derived.channels == channels && derived.left[0] == loaded.left[1] && derived.right[0] == loaded.right[1]);
+            SampleFill fill;
+            SampleData grown;
+            fill.begin(grown, loaded.frames, loaded.rate, loaded.channels);
+            fill.add(loaded.left.data(), loaded.right.data(), loaded.frames);
+            fill.finish();
+            CHECK(grown.channels == channels && grown.left == loaded.left && grown.right == loaded.right);
+        }
+    SampleData captured;
+    captured.channels = 1;
+    captured.left = {0.25f, -0.5f}; captured.right = captured.left;
+    CHECK(keep_capture(captured, 48000, path).empty() && captured.channels == 2);
+    SampleData reopened;
+    CHECK(read_wav(path, reopened).empty() && reopened.channels == 2 && reopened.left == captured.left && reopened.right == captured.right);
+    Overview overview;
+    CHECK(!make_overview(reopened, overview)); // identical stereo still keeps the old unsigned flag
+    std::remove(path.c_str());
+}
+
 // The browser's preview read a piece at a time: WavReader's pieces filled into a SampleFill make read_wav()'s sample to
 // the bit, at every file rate (its own frames, never converted), published as they land; a fill stopped short is cut
 // there; and a voice on a sample still being read plays what has landed, waits silent at its edge, goes on when more
@@ -1608,13 +1720,13 @@ void preview_progressive() {
         write(k.rate, k.channels, k.bits, k.rate * 13 / 10);
         SampleData whole;
         CHECK(read_wav(path, whole, 60, nullptr).empty());
-        CHECK(whole.rate == k.rate && whole.frames == k.rate * 13 / 10 && whole.left.size() == whole.frames); // its own frames
+        CHECK(whole.rate == k.rate && whole.channels == k.channels && whole.frames == k.rate * 13 / 10 && whole.left.size() == whole.frames); // its own frames
         CHECK(whole.model_frames() == uint32_t(std::llround(whole.frames * 44100.0 / k.rate)));
         WavReader reader;
         CHECK(reader.open(path, 60).empty() && reader.rate() == k.rate && reader.frames() == k.rate * 13 / 10);
         SampleData grown;
         SampleFill fill;
-        fill.begin(grown, reader.frames(), reader.rate());
+        fill.begin(grown, reader.frames(), reader.rate(), reader.layout().channels);
         CHECK(grown.growth && grown.frames == whole.frames && grown.rate == whole.rate && grown.left.size() == whole.left.size());
         std::vector<float> l(777), r(777);
         uint32_t landed = 0, got;
@@ -1629,6 +1741,7 @@ void preview_progressive() {
         CHECK(!fill.filling() && grown.growth->whole.load() && !grown.growth->cut.load());
         CHECK(grown.growth->frames.load() == grown.frames);
         CHECK(grown.left == whole.left && grown.right == whole.right);
+        CHECK(grown.channels == whole.channels);
     }
     { // Stopped after a piece: cut where it got to, the rest silent.
         write(48000, 2, 16, 48000);
@@ -2887,6 +3000,76 @@ void pad_fx_and_flex() {
         auto old = std::make_unique<Project>();
         CHECK(load_project(bytes, *old, *patterns).empty() && old->pad_fx_params == pad_fx_defaults && old->flex.quantize);
     }
+}
+
+// Tape Stop is an eighth note regardless of the bar; saved Motion picks the same pad as a live pick.
+void flex_tape_stop_duration() {
+    constexpr unsigned block = 128, rate = 44100;
+    for (const auto& setting : {std::pair<unsigned, unsigned>{1200, 3}, {900, 2}, {1500, 11}}) {
+        for (bool motion : {false, true}) {
+            auto project = std::make_unique<Project>();
+            auto bank = std::make_unique<PatternBank>();
+            project->tempo = setting.first;
+            project->signature = uint8_t(setting.second);
+            load_sound(project->tracks[0], EngineKind::Sampler, 0);
+            MotionPoint point;
+            point.tick = ticks_per_quarter; point.param = motion_flex; point.value = 1;
+            if (motion) CHECK(bank->at[0][0].write_motion(point));
+            auto bytes = save_project(*project, *bank);
+            // An older project without Flex settings still plays its existing Motion.
+            if (motion) for (size_t n = 0; n + 4 <= bytes.size(); ++n)
+                if (std::memcmp(&bytes[n], "PFXP", 4) == 0) std::memcpy(&bytes[n], "XXXX", 4);
+            auto loaded = std::make_unique<Project>();
+            auto loaded_bank = std::make_unique<PatternBank>();
+            CHECK(load_project(bytes, *loaded, *loaded_bank).empty());
+            if (motion) CHECK(loaded_bank->at[0][0].point_at(ticks_per_quarter, motion_flex, 0));
+            auto host = std::make_unique<EngineHost>();
+            host->load(*loaded, *loaded_bank);
+            host->set_audio_format(rate, block);
+            host->send({Command::Type::RecordSource, uint8_t(InputSource::Rear)});
+            host->send({Command::Type::Monitor, 0, 0, 0, 1});
+            std::vector<int32_t> input(block * 2, int32_t(0.25 * 2147483647)), output(block * 2);
+            auto render = [&] { host->render(output.data(), block, 1, input.data()); };
+            for (unsigned n = 0; n < 20; ++n) render();
+            const double normal = output[0];
+            CHECK(normal > 100000);
+            if (motion) host->send({Command::Type::Play});
+            else host->send({Command::Type::FlexBeat, 0, 0, 0, 1});
+            unsigned waited = 0;
+            do { render(); ++waited; } while (host->flex_playing() != 1 && waited < 500);
+            CHECK(host->flex_playing() == 1);
+            std::vector<double> samples;
+            const unsigned duration = unsigned(std::lround(rate * 300.0 / setting.first));
+            while (samples.size() < duration + 2 * block) {
+                for (unsigned f = 0; f < block; ++f) samples.push_back(output[f * 2] / normal);
+                render();
+            }
+            CHECK(samples[duration / 2] > 0.95);
+            CHECK(samples[duration * 7 / 8] > 0.40 && samples[duration * 7 / 8] < 0.60);
+            CHECK(std::fabs(samples[duration + block]) < 0.01);
+        }
+    }
+    // At halfway through the slowdown, a ramp has advanced by 3/8 of its duration, not 1/2.
+    constexpr unsigned duration = 11025;
+    Punch tape;
+    tape.start(PunchKind::Stop, 1, 88200, duration / 4.0, 0);
+    std::vector<float> ramp(duration), right(duration);
+    for (unsigned n = 0; n < duration; ++n) ramp[n] = right[n] = float(n) / duration;
+    tape.process(ramp.data(), right.data(), duration);
+    CHECK(std::fabs(ramp[duration / 2] - 0.375f) < 0.001f);
+    // Pad FX Stop retains its four grid steps, and the Flex pad mappings stay unchanged.
+    CHECK(flex_beat(1).kind == PunchKind::Stop && flex_beat(3).kind == PunchKind::Half && punch_on_pad(0, 6) == int(PunchKind::Stop));
+    Punch stop;
+    constexpr double bar = 88200, grid = bar / 8;
+    stop.start(PunchKind::Stop, 1, bar, grid, 0);
+    std::vector<float> l(unsigned(grid * 2), 0.25f), r = l;
+    stop.process(l.data(), r.data(), unsigned(l.size()));
+    CHECK(l[unsigned(grid)] > 0.24f && l[unsigned(grid * 1.9)] > 0.24f);
+    Punch half;
+    half.start(flex_beat(3).kind, 1, bar, bar / 16, 0);
+    std::fill(l.begin(), l.end(), 0.25f); r = l;
+    half.process(l.data(), r.data(), unsigned(l.size()));
+    CHECK(l[duration + block] > 0.24f);
 }
 
 // MTC in (parity phase 9b): generated time code at each rate, read, settled, followed through jitter, a jump, a lost
@@ -13879,6 +14062,13 @@ void prints_f2a() {
     }
     CHECK(!changed([](Project& p, PatternBank&) { p.tracks[0].mix.mute = true; p.tracks[1].mix.solo = true; }));
     CHECK(!changed([](Project& p, PatternBank&) { p.tracks[0].set_name("Drums"); p.tracks[0].last_pad = 7; p.name[0] = 'X'; }));
+    CHECK(!changed([](Project&, PatternBank& b) { CHECK(b.at[0][3].name.set("Named")); }));
+    {
+        auto b = std::make_unique<PatternBank>(*bank);
+        const auto before = print_hash(*project, *b, states, PrintTap::PostFx, PrintTail::Loop, 48000);
+        CHECK(b->at[0][3].name.set("One") && b->at[1][1].name.set("Two"));
+        CHECK(print_hash(*project, *b, states, PrintTap::PostFx, PrintTail::Loop, 48000) == before);
+    }
     CHECK(!changed([](Project&, PatternBank& b) { put(b.at[1][0], 1, uint8_t(sampler_first_note), 50); }));     // another track's notes
     CHECK(!changed([](Project&, PatternBank& b) { put(b.at[0][0], 5, uint8_t(sampler_first_note), 50); }));     // another pattern
     CHECK(!changed([](Project& p, PatternBank&) { p.buses[0].fx.slots[0].params[0] = 10; p.master.slots[0] = {uint8_t(EffectKind::Drive), false, {}}; }));
@@ -19727,6 +19917,7 @@ static void live_tap() {
 static void* run_tests(void*) {
     tape_timeline_tests();
     halfband_tests();
+    waveform_tests();
     sample_cents_kept();
     xpj_document_round_trip();
     xpj_upgrade_layout();
@@ -19845,6 +20036,7 @@ static void* run_tests(void*) {
     rate_constants();
     mtc_in();
     pad_fx_and_flex();
+    flex_tape_stop_duration();
     onset_hits();
     sample_roots();
     beat_grid();
@@ -19857,6 +20049,8 @@ static void* run_tests(void*) {
     recording();
     recall_lengths();
     preview_progressive();
+    source_channels();
+    pattern_names();
     effects();
     arrange();
     audio_takes();

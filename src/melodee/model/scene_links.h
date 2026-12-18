@@ -160,7 +160,7 @@ inline unsigned scenes_keeping(const Track& track, unsigned p, unsigned* out, un
 // Whether a pattern holds nothing a sequence copy could overwrite: no notes, Motion, punches, Euclid lanes or follow
 // action.
 inline bool blank_pattern(const Pattern& p) {
-    return p.empty() && p.motion.empty() && p.punches.empty() && p.euclids.empty() && !p.follow.on();
+    return p.name.empty() && p.empty() && p.motion.empty() && p.punches.empty() && p.euclids.empty() && !p.follow.on();
 }
 
 // Where a sequence copy puts track t's pattern `from`: the first blank pattern after it (round) that no scene but `but`
