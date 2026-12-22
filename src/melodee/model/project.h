@@ -90,6 +90,8 @@ constexpr bool fx_key_is_bus(unsigned key) { return key >= 17 && key < fx_keys; 
 constexpr bool fx_key_is_sub(unsigned key) { return key >= fx_keys && key < fx_key_count; }
 static_assert(fx_key_count - 1 == strip_key_most, "model/strip.h strip_set() takes the same keys");
 constexpr bool fx_keyable(uint8_t kind) { return kind == 25 || kind == 26; } // EffectKind::Compressor, Gate (engine/effect_info.h checks)
+// A slot that takes a key: those two, and a plug-in effect, which hears it in its sidechain input (one it has).
+constexpr bool fx_key_takes(uint8_t kind) { return fx_keyable(kind) || kind == plugin_effect_kind; }
 // A chain's slots stay packed from the front; `size` of them may be used.
 struct Chain {
     std::array<EffectSlot, max_slots> slots {};

@@ -23,6 +23,10 @@ public:
     // An instrument adds its output into left/right; an effect works on them
     // in place. `frames` is at most the engine host's block.
     virtual void render(float* left, float* right, unsigned frames) = 0;
+    // An effect's sidechain: what the next render() hears in its side input (a CLAP plug-in's second audio input, a
+    // VST2's inputs 3 and 4), `frames` of each at the device's rate; null for none, silence. One without a side input
+    // ignores it.
+    virtual void set_key(const float* left, const float* right) { (void)left; (void)right; }
     // Roadmap P4, plug-in delay compensation: how many device frames its output lags what goes in (an effect) or
     // the notes it is sent (an instrument): the latency the plug-in reports, at the device's rate, and its rate
     // converter's. The engine host delays the other paths to match.

@@ -7082,6 +7082,46 @@ void plugins() {
     CHECK(handed == 2);
 }
 
+// A plug-in effect's sidechain (engine/engine_host.cpp run_chain()): its slot's key reaches it through set_key(),
+// as a keyed Compressor hears it: track 1 playing keys the effect on track 2; key off, it hears none.
+void plugin_sidechain() {
+    struct KeyProbe final : PluginRunner {
+        const float* l = nullptr;
+        const float* r = nullptr;
+        float heard = 0;
+        bool keyed = false;
+        void midi(uint8_t, uint8_t, uint8_t) override {}
+        void silence() override {}
+        void set_key(const float* left, const float* right) override { l = left; r = right; }
+        void render(float*, float*, unsigned frames) override {
+            keyed = l && r;
+            for (unsigned f = 0; keyed && f < frames; ++f) heard = std::max({heard, std::fabs(l[f]), std::fabs(r[f])});
+        }
+    };
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    for (unsigned t : {0u, 1u}) { project->tracks[t].engine = EngineKind::Plugin; project->tracks[t].plugin = uint8_t(3 + t); }
+    EngineHost host;
+    host.load(*project, *bank);
+    FakePlugin key_synth, own_synth;
+    KeyProbe probe;
+    CHECK(host.offer_plugin(3, &key_synth) && host.offer_plugin(4, &own_synth) && host.offer_plugin(7, &probe));
+    host.send({Command::Type::FxKind, 1, 0, 0, int16_t(EffectKind::Plugin)});
+    host.send({Command::Type::FxParam, 1, 0, 0, 7});
+    host.send({Command::Type::FxKey, 1, 0, 0, int16_t(fx_key_track(0))});
+    std::vector<int32_t> out(256);
+    host.send({Command::Type::NoteOn, 0, 0, 60, 100}); // track 1 alone plays
+    for (unsigned n = 0; n < 4; ++n) host.render(out.data(), 128, 1);
+    CHECK(probe.keyed && probe.heard > 0.05f);
+    host.send({Command::Type::FxKey, 1, 0, 0, 0}); // key off: none
+    for (unsigned n = 0; n < 2; ++n) host.render(out.data(), 128, 1);
+    CHECK(!probe.keyed);
+    CHECK(fx_key_takes(plugin_effect_kind) && !fx_keyable(plugin_effect_kind));
+    for (unsigned e : {3u, 4u, 7u}) CHECK(host.offer_plugin(e, nullptr));
+    host.render(out.data(), 128, 1);
+    for (PluginRunner* gone = nullptr; host.take_retired_plugin(gone);) {}
+}
+
 // The transport plug-ins hear (engine/effects.h, EffectClock; the rack hands it on as each plug-in's play head):
 // stopped until Play, then where the song is in quarter notes from its top at the tempo; held where Stop left it;
 // stopped through a count-in and from the top once it is over. A plug-in with a sequencer of its own (LXRXXL
@@ -19802,6 +19842,7 @@ static void* run_tests(void*) {
     instrument_p3();
     instrument_formats_p3();
     plugins();
+    plugin_sidechain();
     plugin_transport();
     plugin_loop();
     card_sample_paths();

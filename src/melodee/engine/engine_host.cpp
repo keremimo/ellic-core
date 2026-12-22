@@ -2380,7 +2380,13 @@ void EngineHost::run_chain(unsigned chain, float* left, float* right, unsigned f
         if (effect.kind() == EffectKind::Plugin) { // the rack's plug-in for the entry it names; none yet: through
             quiet = false; why = 'p'; // a plug-in rests by its own gate
             auto* runner = runner_of(unsigned(effect.param(0)));
-            if (runner && !effect.bypassed()) runner->render(left, right, frames);
+            if (runner && !effect.bypassed()) {
+                const float* kl = nullptr; // its sidechain: what keys it, as a keyed Compressor hears it (key_buffers())
+                const float* kr = nullptr;
+                if (const unsigned key = fx_key[chain][k]; key && key < fx_key_count) key_buffers(chain, key, kl, kr);
+                runner->set_key(kl, kr);
+                runner->render(left, right, frames);
+            }
             continue;
         }
         if (!quiet) { effect.process(left, right, frames); continue; }
@@ -2545,7 +2551,7 @@ void EngineHost::plan_keys() {
         for (unsigned k = 0; k < max_slots; ++k) {
             if (fx[n][k].kind() == EffectKind::None) break;
             unsigned key = fx_key[n][k];
-            if (!key || !fx_keyable(uint8_t(fx[n][k].kind()))) continue;
+            if (!key || !fx_key_takes(uint8_t(fx[n][k].kind()))) continue;
             key_sources |= 1u << (key - 1); // tracks 0-15, buses 16-19, submixes 20-27
             if (n < track_count && fx_key_is_track(key) && key - 1 != n) keyed_track[n] = true;
         }
