@@ -17,6 +17,7 @@ struct ZoneShape {
     uint8_t flags = 0;
     uint8_t round = 0;  // round robin: its turn (1 up), 0 always
     uint16_t part = 0;  // its file, as LoadedSample::part_state counts them
+    bool one_shot = false; // the file plays it out whole (issue 162: ZONES' Shift + Chop flips it)
     bool covers(int key, int velocity) const {
         return key >= low_key && key <= high_key && velocity >= low_velocity && velocity <= high_velocity;
     }

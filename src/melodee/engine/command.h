@@ -224,7 +224,10 @@ struct Command {
         NoteFx,
         // What MIDI FX read of the project: index = its key (0-11), value = its scale (model/scales.h), position = the
         // tracks on the Drums layout (a bit a track), whose notes SCALE leaves as they are.
-        NoteKey
+        NoteKey,
+        // Issue 162: a zone's own play mode (ZONES' Shift + Chop): track, index = pad, position = zone, micros =
+        // sample slot, value = -1 the file's, 0 one shot, 1 note on (model/sampler.h ZoneTrim::play).
+        ZonePlay,
 
     };
     enum SubPart : uint16_t { SubLevel, SubPan, SubMute, SubSolo, SubSend0 }; // SubMix's index; SubSend0 + bus
@@ -259,6 +262,11 @@ struct Command {
 inline Command zone_trim_command(unsigned track, const ZoneTrim& z) {
     Command c {Command::Type::ZoneTrim, uint8_t(track), uint8_t(int(z.tune) + 128), uint16_t(z.pad), int16_t(z.level)};
     c.position = z.zone; c.micros = z.slot;
+    return c;
+}
+inline Command zone_play_command(unsigned track, unsigned pad, unsigned zone, unsigned slot, int play) {
+    Command c {Command::Type::ZonePlay, uint8_t(track), 0, uint16_t(pad), int16_t(play)};
+    c.position = zone; c.micros = slot;
     return c;
 }
 

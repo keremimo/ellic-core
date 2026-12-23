@@ -850,6 +850,16 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
         for (unsigned n = 0; n < sampler_pads; ++n) if (tr.pads[n].used() && !tr.pads[n].plain_layers()) write_layers(w, n, tr.pads[n]);
         w.end(at);
     }
+    for (unsigned t = 0; t < track_count; ++t) { // issue 162: pads with a forced play mode: track, then pad and mode
+        const auto& tr = project.tracks[t];
+        unsigned own = 0;
+        for (const auto& pad : tr.pads) own += pad.used() && pad.play_force >= 0;
+        if (!own) continue;
+        at = w.begin("PPFM");
+        w.u8(t); w.u8(own);
+        for (unsigned n = 0; n < sampler_pads; ++n) if (tr.pads[n].used() && tr.pads[n].play_force >= 0) { w.u8(n); w.u8(uint8_t(tr.pads[n].play_force)); }
+        w.end(at);
+    }
     for (unsigned t = 0; t < track_count; ++t) { // issue 66: CC layers' controller, where not CC 4: track, then pad and CC
         const auto& tr = project.tracks[t];
         unsigned own = 0;
@@ -1018,6 +1028,18 @@ std::vector<uint8_t> save_project(const Project& project, const PatternBank& pat
             }
             w.end(at);
         }
+    for (unsigned t = 0; t < track_count; ++t) { // issue 162: zones' own play modes: track, pad, slot, zone, mode
+        const auto& tr = project.tracks[t];
+        unsigned own = 0;
+        for (const auto& z : tr.zone_trims)
+            own += z.used() && z.play >= 0 && tr.pads[z.pad % sampler_pads].sample == z.slot;
+        if (!own) continue;
+        at = w.begin("ZPLY");
+        w.u8(t); w.u8(own);
+        for (const auto& z : tr.zone_trims)
+            if (z.used() && z.play >= 0 && tr.pads[z.pad % sampler_pads].sample == z.slot) { w.u8(z.pad); w.u16(z.slot); w.u16(z.zone); w.u8(uint8_t(z.play)); }
+        w.end(at);
+    }
     for (unsigned t = 0; t < track_count; ++t) { // the four sends of a track that sends to more than one bus (round 2)
         const auto& sends = project.tracks[t].mix.sends;
         if (std::count_if(sends.begin(), sends.end(), [](uint8_t v) { return v > 0; }) < 2) continue; // TRAK says it already
@@ -1611,6 +1633,24 @@ std::string load_project(const std::vector<uint8_t>& data, Project& target, Patt
             if (t >= track_count) continue;
             unsigned used = r.u8();
             for (unsigned k = 0; k < used && r.ok; ++k) read_layers(r, project->tracks[t].pads.data(), sampler_pads, sample_slots);
+        } else if (name == "PPFM") { // issue 162: pads' forced play mode; without it each zone plays as loaded
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            unsigned own = r.u8();
+            for (unsigned k = 0; k < own && r.ok; ++k) {
+                unsigned n = r.u8(), force = r.u8();
+                if (r.ok && n < sampler_pads && force <= 1) project->tracks[t].pads[n].play_force = int8_t(force);
+            }
+        } else if (name == "ZPLY") { // issue 162: zones' own play modes; without it each zone plays as loaded
+            unsigned t = r.u8();
+            if (t >= track_count) continue;
+            unsigned own = r.u8();
+            for (unsigned k = 0; k < own && r.ok; ++k) {
+                unsigned pad = r.u8(), slot = r.u16(), zone = r.u16(), play = r.u8();
+                if (!r.ok || pad >= sampler_pads || slot >= sample_slots || play > 1) continue;
+                if (project->tracks[t].pads[pad].sample != slot) continue; // another file's zones are not these
+                set_trim_play(project->tracks[t].zone_trims, pad, zone, slot, int(play));
+            }
         } else if (name == "LYCC") { // issue 66: CC layers' controller; without it CC 4
             unsigned t = r.u8();
             if (t >= track_count) continue;

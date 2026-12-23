@@ -871,6 +871,9 @@ void EngineHost::apply(const Command& c) {
     case Type::ZoneTrim: // round 3 "instrument C"
         slot.sampler.set_trim(c.index, c.position, c.micros, int(c.pattern) - 128, c.value);
         break;
+    case Type::ZonePlay: // issue 162: a zone's own play mode
+        slot.sampler.set_trim_play(c.index, c.position, c.micros, c.value);
+        break;
     case Type::KeyedRoot: slot.sampler.set_keyed_root(c.value); break;
     case Type::PadMute: { // Mute Notes (issue 27): what the pad plays rings on
         const unsigned t = c.track % track_count;

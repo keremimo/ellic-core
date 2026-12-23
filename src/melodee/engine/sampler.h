@@ -93,6 +93,10 @@ public:
         else melodee::set_trim(trims, pad, zone, slot, tune, level);
         mark(pad);
     }
+    void set_trim_play(unsigned pad, uint32_t zone, unsigned slot, int play) {
+        melodee::set_trim_play(trims, pad, zone, slot, play);
+        mark(pad);
+    }
     // Motion on a pad's own values (model/pad_params.h): the value plays
     // until the pad's lane moves again or restore_pads() gives every pad its
     // own values back (the pattern's start, Stop). What the pad plays hears it.

@@ -373,6 +373,10 @@ unsigned fill_layers(const juce::var& instrument, const std::vector<Layer>& laye
 }
 
 // The pad's sound as the MPC's pad or keygroup has it: level, pan, tune, envelope, filter.
+// Issue 162: a pad's forced play mode beats the file's, as it does on the device.
+inline bool export_one_shot(const PadSound& pad, bool file_shot) {
+    return pad.play_force >= 0 ? pad.play_force == 0 : file_shot;
+}
 void fill_sound(const juce::var& instrument, const PadSound& pad, bool muted, int coarse, bool one_shot) {
     put(instrument, "coarseTune", whole(std::clamp(coarse, -36, 36)));
     put(instrument, "fineTune", whole(pad.fine));
@@ -519,10 +523,11 @@ juce::var keygroup_track(const juce::var& doc, const PadPlan& plan, const PadSou
             const auto& group = plan.keys[k];
             if (fill_layers(instrument, group.layers, true, files, used, report)) {
                 // An instrument's notes carry the pad's pitch in their keys; a WAV pad's keygroup carries it in its tune.
-                fill_sound(instrument, pad, false, plan.instrument ? 0 : pad.pitch, group.one_shot);
+                const bool shot = export_one_shot(pad, group.one_shot);
+                fill_sound(instrument, pad, false, plan.instrument ? 0 : pad.pitch, shot);
                 put(instrument, "lowNote", whole(group.low_key));
                 put(instrument, "highNote", whole(group.high_key));
-                put(instrument, "triggerMode", whole(group.one_shot ? 0 : 2));
+                put(instrument, "triggerMode", whole(shot ? 0 : 2));
                 if (plan.instrument) {
                     // An instrument's attack and release as the MPC's 0..1 for the seconds Melodee plays them
                     // in (its zones' own stages over the pad's): what read_keygroup() made of them, back.
@@ -751,7 +756,7 @@ std::string export_mpc3_project(const Project& project, const PatternBank& patte
                 if (layers.empty()) continue;
                 if (!pitched[n]) { plan.drum = std::move(layers); continue; }
                 Keygroup all; // played at other pitches: one keygroup over every key, its own pitch at 60
-                all.one_shot = pad.play == PadPlay::OneShot;
+                all.one_shot = export_one_shot(pad, pad.play == PadPlay::OneShot);
                 all.layers = std::move(layers);
                 if (keyed) for (auto& layer : all.layers) layer.root = keyed_root(project, track); // a KEYGROUP track: its note
 

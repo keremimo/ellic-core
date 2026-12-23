@@ -6775,6 +6775,143 @@ void sampler_zones() {
     }
 }
 
+// Issue 162: a keygroup's play mode (Stage PLAY's Shift + K1) beats every zone's file setting either way.
+void keygroup_play_force() {
+    // A one-shot zone on a Note On pad plays out whole when let go; forced Note On gates it.
+    {
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.one_shot = true; z.end = 200000;
+        r.build(PadPlay::Gate);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(10000);
+        r.engine->note_off(60);
+        CHECK(peak_of(r.run(30000), 0) > 0.2f); // the file's: out whole
+    }
+    {
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.one_shot = true; z.end = 200000;
+        r.pad.play_force = 1;
+        r.build(PadPlay::Gate);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(10000);
+        r.engine->note_off(60);
+        r.run(44100); // past the release
+        CHECK(peak_of(r.run(2000), 0) < 0.15f); // forced Note On: gated
+    }
+    // A gated looping zone ends on release; forced One Shot plays on with no loop.
+    {
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.loop = ZoneLoop::On; z.loop_start = 10000; z.loop_end = 20000; z.end = 200000;
+        r.build(PadPlay::Gate);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(30000); // round the loop and back
+        r.engine->note_off(60);
+        r.run(44100);
+        CHECK(peak_of(r.run(2000), 0) < 0.15f); // the file's: gated
+    }
+    {
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.loop = ZoneLoop::On; z.loop_start = 10000; z.loop_end = 20000; z.end = 200000;
+        r.pad.play_force = 0;
+        r.build(PadPlay::Gate);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(30000);
+        r.engine->note_off(60);
+        CHECK(peak_of(r.run(40000), 0) > 0.2f); // forced One Shot: plays on, no loop
+    }
+}
+
+// Issue 162: a zone's own flip beats the file's; the pad's force still beats the flip.
+void keygroup_zone_play() {
+    { // a one-shot zone the ZONES page gated: let go, it ends
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.one_shot = true; z.end = 200000;
+        r.build(PadPlay::Gate);
+        ZoneTrims trims;
+        CHECK(set_trim_play(trims, 0, 0, 3, 1));
+        r.engine->set_trims(trims);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(10000);
+        r.engine->note_off(60);
+        r.run(44100); // past the release
+        CHECK(peak_of(r.run(2000), 0) < 0.15f);
+    }
+    { // a gated looping zone flipped to one shot: let go, it plays on with no loop
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.loop = ZoneLoop::On; z.loop_start = 10000; z.loop_end = 20000; z.end = 200000;
+        r.build(PadPlay::Gate);
+        ZoneTrims trims;
+        CHECK(set_trim_play(trims, 0, 0, 3, 0));
+        r.engine->set_trims(trims);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(30000);
+        r.engine->note_off(60);
+        CHECK(peak_of(r.run(40000), 0) > 0.2f);
+    }
+    { // the pad's force beats the zone's flip
+        ZoneRig r;
+        r.part(zone_tone(220, 0.5f, 200000));
+        auto& z = r.zone(0); z.root = 60; z.one_shot = true; z.end = 200000;
+        r.pad.play_force = 0;
+        r.build(PadPlay::Gate);
+        ZoneTrims trims;
+        CHECK(set_trim_play(trims, 0, 0, 3, 1));
+        r.engine->set_trims(trims);
+        r.engine->set_keyed(true);
+        r.engine->note_on(60, 127);
+        r.run(10000);
+        r.engine->note_off(60);
+        CHECK(peak_of(r.run(30000), 0) > 0.2f); // forced One Shot: out whole, whatever the flip said
+    }
+}
+
+// Issue 162: a pad's forced play mode is kept in a project file; without it each zone plays as loaded.
+void keygroup_play_kept() {
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    project->tracks[0].engine = EngineKind::Keygroup;
+    project->tracks[0].pads[0].sample = 0;
+    project->tracks[0].pads[0].play = PadPlay::Gate;
+    project->tracks[0].pads[0].play_force = 1;
+    project->tracks[1].pads[5].sample = 1; // no force: the file's
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*project, *bank), *back, *back_bank).empty());
+    CHECK(back->tracks[0].pads[0].play_force == 1);
+    CHECK(back->tracks[1].pads[5].play_force == -1);
+}
+
+// Issue 162: a zone's own play mode is kept in ZPLY; without it each zone plays as loaded.
+void keygroup_zone_play_kept() {
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    project->tracks[0].engine = EngineKind::Keygroup;
+    project->tracks[0].pads[0].sample = 0;
+    CHECK(set_trim_play(project->tracks[0].zone_trims, 0, 2, 0, 1));
+    project->tracks[0].pads[1].sample = 1;
+    CHECK(set_trim_play(project->tracks[0].zone_trims, 1, 4, 1, 0));
+    auto back = std::make_unique<Project>();
+    auto back_bank = std::make_unique<PatternBank>();
+    CHECK(load_project(save_project(*project, *bank), *back, *back_bank).empty());
+    const ZoneTrim* a = find_trim(back->tracks[0].zone_trims, 0, 2, 0);
+    CHECK(a && a->play == 1);
+    const ZoneTrim* b = find_trim(back->tracks[0].zone_trims, 1, 4, 1);
+    CHECK(b && b->play == 0);
+    CHECK(!find_trim(back->tracks[0].zone_trims, 0, 3, 0));
+}
+
 // A note's pitch: a chord on one pad, kept through steps and files, older files reading as before.
 void note_pitches() {
     { // a FLAC's loop, kept from the WAV it was made of
@@ -19875,6 +20012,10 @@ static void* run_tests(void*) {
     parked_load();
     sample_rates_p2();
     sampler_zones();
+    keygroup_play_force();
+    keygroup_play_kept();
+    keygroup_zone_play();
+    keygroup_zone_play_kept();
     keygroup_glide();
     keygroup_split();
     keygroup_wav_keys_apart();
