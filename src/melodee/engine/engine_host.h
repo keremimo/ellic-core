@@ -294,6 +294,27 @@ public:
     bool input_taken() const { return source_taken.load(std::memory_order_relaxed); }
 
     // Feedback, any thread.
+    struct PlaybackView {
+        enum class State : uint8_t { Stopped, Transition, CountingIn, NoPosition, Active };
+        State state = State::Stopped;
+        unsigned pattern = 0;
+        int position = -1;
+        bool song = false;
+    };
+    // One track's last processed tick, not speaker-time: Active pairs its pattern and directed, speed-adjusted written
+    // position, and indicates Song mode. Other states have no usable fields. This is one atomic observation,
+    // independent of the legacy feedback getters and of other tracks' views.
+    PlaybackView playback_view(unsigned track) const {
+        const uint64_t bits = playback_views[track % track_count].load(std::memory_order_acquire);
+        PlaybackView view;
+        view.state = PlaybackView::State((bits >> 41) & 7);
+        if (view.state == PlaybackView::State::Active) {
+            view.position = int(uint32_t(bits));
+            view.pattern = unsigned((bits >> 32) & 255);
+            view.song = (bits >> 40) & 1;
+        }
+        return view;
+    }
     bool playing() const { return is_playing.load(std::memory_order_relaxed); }
     uint32_t ticks() const { return tick_count.load(std::memory_order_relaxed); } // clock ticks since Play, ticks_per_quarter a quarter
     // Where a track is in its pattern, in ticks; -1 while it plays none.
@@ -1466,6 +1487,19 @@ private:
     uint32_t random = 0x2545F491u;
 
     std::atomic<bool> is_playing {false};
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "playback views must be lock-free");
+    static_assert(pattern_count <= 256, "playback view pattern must fit");
+    // Low 32 bits: written tick; next 8: pattern; next 1: Song; next 3: state.
+    std::array<std::atomic<uint64_t>, track_count> playback_views {};
+    void invalidate_playback_views(PlaybackView::State state) {
+        const uint64_t bits = uint64_t(state) << 41;
+        for (auto& view : playback_views) view.store(bits, std::memory_order_release);
+    }
+    void publish_playback_view(unsigned track, unsigned pattern, int position) {
+        const uint64_t bits = uint32_t(position) | uint64_t(pattern) << 32 |
+                              uint64_t(song_mode) << 40 | uint64_t(PlaybackView::State::Active) << 41;
+        playback_views[track].store(bits, std::memory_order_release);
+    }
     std::atomic<uint32_t> tick_count {0};
     std::array<std::atomic<int>, track_count> positions_now {};
     std::array<std::atomic<uint32_t>, track_count> passes_now {};

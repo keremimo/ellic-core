@@ -1468,6 +1468,139 @@ void arrange() {
         CHECK(host.pattern_of(0) == 1);
     }
 }
+void playback_views() {
+    using State = EngineHost::PlaybackView::State;
+    auto project = std::make_unique<Project>();
+    auto bank = std::make_unique<PatternBank>();
+    load_sound(project->tracks[0], EngineKind::Sampler, 0);
+    project->tempo = 3000;
+    bank->at[0][0].length = 3 * project->bar_ticks();
+    bank->at[0][1].length = ticks_per_quarter;
+    CHECK(project->song.place({0, 1, 0, 1, false}));
+    CHECK(project->song.place({0, 0, 1, 1, false}));
+    CHECK(project->song.place({0, 0, 2, 1, true}));
+    project->song.loop_start = 0; project->song.loop_end = 3;
+    auto host = std::make_unique<EngineHost>();
+    host->load(*project, *bank);
+    std::array<int32_t, 256> out {};
+    auto render = [&] { host->render(out.data(), 128, 1); };
+    auto inactive = [&](unsigned track, State state) {
+        const auto view = host->playback_view(track);
+        CHECK(view.state == state && view.position == -1 && view.pattern == 0 && !view.song);
+    };
+    inactive(0, State::Stopped);
+    CHECK(host->send({Command::Type::Play, 1, 0, 0, 1})); render();
+    inactive(0, State::CountingIn);
+    for (unsigned n = 0; n < 1000 && host->playback_view(0).state == State::CountingIn; ++n) render();
+    auto first = host->playback_view(0);
+    CHECK(first.state == State::Active && first.song && first.pattern == 1 && first.position >= 0);
+    inactive(1, State::NoPosition);
+    CHECK(host->playback_view(track_count).pattern == first.pattern);
+
+    // A reader straddles a real Song transition: the legacy pair is impossible for the short pattern.
+    std::atomic<unsigned> phase {0};
+    unsigned old_pattern = 0;
+    int new_position = -1;
+    EngineHost::PlaybackView before, after;
+    std::thread reader([&] {
+        old_pattern = host->pattern_of(0);
+        before = host->playback_view(0);
+        phase.store(1, std::memory_order_release);
+        while (phase.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+        new_position = host->position_of(0);
+        after = host->playback_view(0);
+    });
+    while (phase.load(std::memory_order_acquire) != 1) std::this_thread::yield();
+    for (unsigned n = 0; n < 1000 && !(host->song_bar() == 1 && host->position_of(0) >= 1200); ++n) render();
+    CHECK(host->song_bar() == 1 && host->position_of(0) >= 1200);
+    phase.store(2, std::memory_order_release);
+    reader.join();
+    CHECK(old_pattern == 1 && new_position >= int(ticks_per_quarter));
+    CHECK(before.state == State::Active && before.song && before.pattern == 1 && before.position < int(ticks_per_quarter));
+    CHECK(after.state == State::Active && after.song && after.pattern == 0 && after.position >= int(ticks_per_quarter));
+
+    std::atomic<bool> done {false}, invalid {false};
+    std::atomic<unsigned> reads {0};
+    std::thread concurrent([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            const auto view = host->playback_view(0);
+            if (view.state == State::Active &&
+                (!view.song || view.position < 0 ||
+                 (view.pattern == 0 ? view.position >= int(3 * project->bar_ticks()) :
+                  view.pattern == 1 ? view.position >= int(ticks_per_quarter) : true)))
+                invalid.store(true, std::memory_order_relaxed);
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    while (!reads.load(std::memory_order_relaxed)) std::this_thread::yield();
+    bool silent = false, looped = false, short_pattern = false;
+    unsigned previous = host->song_bar();
+    for (unsigned n = 0; n < 2100; ++n) {
+        render();
+        const auto view = host->playback_view(0);
+        silent |= view.state == State::NoPosition;
+        short_pattern |= view.state == State::Active && view.pattern == 1;
+        looped |= host->song_bar() < previous;
+        previous = host->song_bar();
+    }
+    done.store(true, std::memory_order_release);
+    concurrent.join();
+    CHECK(silent && looped && short_pattern && !invalid.load());
+    CHECK(host->send({Command::Type::Stop})); render();
+    inactive(0, State::Stopped);
+    CHECK(host->send({Command::Type::SongLoop, 0, 0, 0, 0}));
+    CHECK(host->send({Command::Type::Play, 0, 0, 1, 1}));
+    for (unsigned n = 0; n < 1000 && (n == 0 || host->playing()); ++n) render();
+    CHECK(!host->playing());
+    inactive(0, State::Stopped);
+
+    auto other = std::make_unique<Project>();
+    auto other_bank = std::make_unique<PatternBank>();
+    load_sound(other->tracks[0], EngineKind::Sampler, 0);
+    other->tracks[0].speed = 9;
+    other->tracks[0].direction = uint8_t(PlayDirection::Reverse);
+    other_bank->at[0][0].length = 4 * sixteenth_ticks;
+    auto pack = std::make_unique<ProjectPack>(*other, *other_bank);
+    host->reload(*pack, false);
+    inactive(0, State::Stopped);
+    CHECK(host->send({Command::Type::Play}));
+    auto played = played_pattern(other_bank->at[0][0], other->tracks[0].speed);
+    StepClock clock;
+    clock.q = std::max(1u, played.q());
+    clock.speed = speed_of(other->tracks[0].speed);
+    for (unsigned n = 0; n < 100; ++n) {
+        render();
+        const auto view = host->playback_view(0);
+        const auto at = (host->ticks() - 1) % played.length;
+        const auto heard = directed_tick(at, played.length, clock, PlayDirection::Reverse, 0).from;
+        CHECK(view.state == State::Active && !view.song && view.pattern == 0 &&
+              view.position == int(uint64_t(heard) * clock.speed.num / clock.speed.den));
+    }
+    Command locate {Command::Type::Locate};
+    locate.position = 777;
+    CHECK(host->send(locate)); render();
+    const auto located = host->playback_view(0);
+    CHECK(located.state == State::Active && !located.song && located.pattern == 0 &&
+          located.position == host->position_of(0));
+    host->set_parking(true);
+    const uint32_t serial = host->park();
+    CHECK(serial);
+    for (unsigned n = 0; n < 100 && !host->parked(serial); ++n) render();
+    CHECK(host->parked(serial));
+    inactive(0, State::Transition);
+    host->resume(serial);
+    for (unsigned n = 0; n < 100 && host->playback_view(0).state != State::Active; ++n) render();
+    CHECK(host->playback_view(0).state == State::Active);
+    const float rate = dsp::sample_rate();
+    host->set_audio_format(rate == 44100 ? 48000 : 44100, 0); render();
+    inactive(0, State::Transition);
+    host->set_audio_format(rate, 0);
+    auto restored = std::make_unique<ProjectPack>(*other, *other_bank);
+    host->reload(*restored, false);
+    CHECK(host->send({Command::Type::Stop})); render();
+    inactive(0, State::Stopped);
+}
+
 void effects() {
     // Pad FX: a load sets each pad's chain and takes the last project's away, a pad that had one set by its project
     // or by a command alike (the host keeps which pads have a kind, so a load passes the others unread).
@@ -3022,6 +3155,9 @@ void mtc_in() {
         render();
         CHECK(host.playing() && host.mtc_following() && host.ticks() >= 4800 && host.ticks() <= 4806 && host.position_of(0) >= 960 &&
               host.position_of(0) <= 966 && host.mtc_places() == 1);
+        auto view = host.playback_view(0);
+        CHECK(view.state == EngineHost::PlaybackView::State::Active && !view.song &&
+              view.pattern == host.pattern_of(0) && view.position == host.position_of(0));
         // A master 0.1 % fast with up to 1 ms of jitter: the song keeps on its time, trimmed about 1000 ppm.
         double start = 2.5;
         uint64_t from = frame - 128; // where 2.5 s was
@@ -3068,6 +3204,9 @@ void mtc_in() {
         mtc(1, 8.5, frame);
         render();
         CHECK(host.song_playing() && host.song_bar() == 4 && host.position_of(0) >= 960 && host.position_of(0) <= 966);
+        view = host.playback_view(0);
+        CHECK(view.state == EngineHost::PlaybackView::State::Active && view.song &&
+              view.pattern == host.pattern_of(0) && view.position == host.position_of(0));
         for (unsigned n = 0; n < 600; ++n) render(); // into bar 6: three beats left of bar 5 (1.5 s), 1.74 s rendered
         CHECK(host.song_bar() == 5);
         host.send({Command::Type::Stop});
@@ -3076,6 +3215,9 @@ void mtc_in() {
         mtc(1, 10.0, frame); // bar 6 on the bar line: the loop's bar 3 (index 2 + (5 - 2) % 2 = 3)
         render();
         CHECK(host.song_bar() == 3 && host.position_of(0) >= 0 && host.position_of(0) <= 6);
+        view = host.playback_view(0);
+        CHECK(view.state == EngineHost::PlaybackView::State::Active && view.song &&
+              view.pattern == host.pattern_of(0) && view.position == host.position_of(0));
         host.send({Command::Type::Stop});
         host.send({Command::Type::SongLoop, 0, 0, 0, 0});
         host.send({Command::Type::Play, 0, 0, 0, 1});
@@ -3088,6 +3230,7 @@ void mtc_in() {
         mtc(1, 20.5, frame); // bar 11 of an eight-bar song
         render(); render();
         CHECK(!host.playing() && !host.mtc_following());
+        CHECK(host.playback_view(0).state == EngineHost::PlaybackView::State::Stopped);
         CHECK(host.dropped() == 0 && host.midi_dropped() == 0);
     }
 }
@@ -19900,6 +20043,7 @@ static void* run_tests(void*) {
     preview_progressive();
     effects();
     arrange();
+    playback_views();
     audio_takes();
     motion();
     pressure_lane();

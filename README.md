@@ -8,6 +8,13 @@ A product adds this repository as its `core/` submodule and includes
 `core.mk`, which lists the sources and the flags they need. See
 [AGENTS.md](AGENTS.md) for what belongs here and what does not.
 
+Playback-follow consumers should read `EngineHost::playback_view(track)` once
+and use its fields only when `state` is `PlaybackView::State::Active`. This
+atomic snapshot pairs the pattern with its directed, speed-adjusted written
+pattern tick and Song-mode flag. It describes the last processed tick, not an
+absolute Song bar or speaker-time alignment; separate legacy feedback getters
+do not form a coherent snapshot.
+
 Melodee is by Kerem Kiliç (Ellic Studio). The core's own code is under the
 MIT licence ([LICENSE](LICENSE)). It is built with JUCE, which has licences
 of its own: see [THIRD_PARTY.md](THIRD_PARTY.md) before shipping a binary.

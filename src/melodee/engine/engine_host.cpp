@@ -99,6 +99,7 @@ EngineHost::~EngineHost() {
 
 // Before the audio thread runs: copies into the patterns it already holds.
 void EngineHost::load(const Project& project, const PatternBank& bank) {
+    invalidate_playback_views(PlaybackView::State::Stopped);
     for (unsigned t = 0; t < track_count; ++t)
         for (unsigned p = 0; p < pattern_count; ++p) *patterns[t][p] = played_pattern(bank.at[t][p], project.tracks[t].speed);
     for (unsigned n = 0; n < sample_slots; ++n) { // each sample's chop, for slice hits (issue 24); a live host's shell sends them again
@@ -1407,6 +1408,7 @@ void EngineHost::apply(const Command& c) {
     }
     case Type::Play:
         if (running) break;
+        invalidate_playback_views(c.track == 1 ? PlaybackView::State::CountingIn : PlaybackView::State::Transition);
         mtc_off(); // MTC in places it right after (MtcIn locate)
         running = true; until_tick = 0;
         drop_hits();
@@ -1444,6 +1446,7 @@ void EngineHost::apply(const Command& c) {
         }
         break;
     case Type::Stop:
+        invalidate_playback_views(PlaybackView::State::Stopped);
         running = false;
         drop_hits(); // a ratchet's hits still to come go with it
         mtc_off();
@@ -1508,6 +1511,7 @@ void EngineHost::apply(const Command& c) {
         break;
     case Type::Locate:
         if (!running || song_mode) break;
+        invalidate_playback_views(PlaybackView::State::Transition);
         sync_stop(frame_now); // the clocks go on from the new place: Song Position and Continue
         tick_now = c.position; until_tick = 0; // the new place plays at once
         restart_ahead();
@@ -3280,6 +3284,7 @@ void EngineHost::mtc_off() {
 // plays at). Patterns: every track from the patterns' start, as Locate (the tick since Play, each track's pattern round
 // as many times as fits). Song: the bar and the tick in it, round the loop as the song plays it; past its end, it stops.
 void EngineHost::mtc_place(double seconds) {
+    invalidate_playback_views(running ? PlaybackView::State::Transition : PlaybackView::State::Stopped);
     double ticks = std::max(0.0, seconds) * tempo / 10.0 / 60.0 * ticks_per_quarter;
     if (song_mode && !song.tempo.empty()) // roadmap P5: through the song's tempo lane, bar by bar
         ticks = song.tempo.bars_at(std::max(0.0, seconds), double(bar) / ticks_per_quarter, global_tempo) * bar;
@@ -3312,6 +3317,7 @@ void EngineHost::mtc_place(double seconds) {
     }
     tick_count.store(tick_now, std::memory_order_relaxed);
     restart_ahead();
+    if (!running) invalidate_playback_views(PlaybackView::State::Stopped);
     mtc_on = running; mtc_at = seconds; mtc_error = 0; speed = 1; mtc_misses = 0;
     mtc_now.store(mtc_on, std::memory_order_relaxed);
     mtc_placed.fetch_add(1, std::memory_order_relaxed);
@@ -4224,7 +4230,7 @@ void EngineHost::tick() {
     // A pattern render ends after its ticks, on the frame.
     if (!bounce_song && render_out.running() && tick_now >= bounce_ticks) render_out.finish(block_at);
     if (bar_phase() == 0) { freeze_at_bar(); bar_start(); } // freeze plan F2b: a frozen track switches on a bar line
-    if (!running) return;
+    if (!running) { invalidate_playback_views(PlaybackView::State::Stopped); return; }
     // Issue 40: mutes and solos pressed while playing with Rec quantize on, on their step, before this tick's notes. A
     // transport that jumped back (a loop, a locate) more than a step before it: now.
     if (mute_wait_set | solo_wait_set | pad_waits)
@@ -4242,6 +4248,7 @@ void EngineHost::tick() {
         auto& slot = slots[t];
         bool sound = slot.engine != nullptr, midi = out_channel[t] && out_mode[t]; // an empty track may still play MIDI out
         if ((!sound && !midi) || slot.silent) {
+            playback_views[t].store(uint64_t(PlaybackView::State::NoPosition) << 41, std::memory_order_release);
             drop_kept(t); // pad-fx C: its pattern's punches stop with it
             if (slot.print_on || slot.print.playing()) { slot.print.release(dsp::sample_rate()); slot.print_on = false; } // a STOP, no clip
             if (slot.audio.player.playing()) slot.audio.player.release(dsp::sample_rate()); // freeze plan F3
@@ -4258,7 +4265,9 @@ void EngineHost::tick() {
         if (edit_loop(t, length, from, span)) { at = from + elapsed % span; pass = elapsed / span; end = from + span; base = slot.loop_from; } // its bars over and over
         Speed sp = speed_of(speeds_now[t].load(std::memory_order_relaxed)); // published as written (its pattern plays scaled)
         const uint32_t heard = directed(t, pattern, at, end, base, pass).from; // the step it plays, backward or shuffled
-        positions_now[t].store(int(uint64_t(heard) * sp.num / sp.den), std::memory_order_relaxed);
+        const int position = int(uint64_t(heard) * sp.num / sp.den);
+        positions_now[t].store(position, std::memory_order_relaxed);
+        publish_playback_view(t, slot.pattern, position);
         starts_now[t].store(slot.start, std::memory_order_relaxed);
         if (!pattern.punches.empty()) play_pattern_punches(t, pattern, at, end); // pad-fx C: punches kept with it
         passes_now[t].store(pass, std::memory_order_relaxed);
@@ -4522,6 +4531,7 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
     guard(); // the overload guard, at the block's first frame (roadmap P2)
     track_ns.fill(0);
     if (reformatting) { // a new rate: silent until the Reload has built everything again at it
+        invalidate_playback_views(running ? PlaybackView::State::Transition : PlaybackView::State::Stopped);
         std::fill(out, out + 2 * frames, 0);
         if (fixed) std::fill(fixed, fixed + 2 * frames, 0);
         if (stems) std::fill(stems, stems + size_t(track_count) * block, 0.0f);
@@ -5426,6 +5436,7 @@ void EngineHost::render(int32_t* out, unsigned frames, float volume, const int32
 }
 
 void EngineHost::go_parked() {
+    invalidate_playback_views(running ? PlaybackView::State::Transition : PlaybackView::State::Stopped);
     is_parked = true;
     parked_frames = 0;
     parks_done.fetch_add(1, std::memory_order_relaxed);
